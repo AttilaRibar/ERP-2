@@ -1,5 +1,7 @@
 "use server";
 
+
+import { requirePermission } from "@/lib/auth/permissions";
 import { db } from "@/lib/db";
 import { partners } from "@/lib/db/schema";
 import { eq, ilike, or } from "drizzle-orm";
@@ -22,6 +24,7 @@ export type PartnerFormState = {
 };
 
 export async function getPartners(search?: string, typeFilter?: string) {
+  await requirePermission("partners:read");
   const conditions = [];
   if (search) {
     conditions.push(
@@ -46,11 +49,13 @@ export async function getPartners(search?: string, typeFilter?: string) {
 }
 
 export async function getPartnerById(id: number) {
+  await requirePermission("partners:read");
   const result = await db.select().from(partners).where(eq(partners.id, id));
   return result[0] ?? null;
 }
 
 export async function createPartner(formData: FormData): Promise<PartnerFormState> {
+  await requirePermission("partners:write");
   const raw = {
     name: formData.get("name") as string,
     email: formData.get("email") as string,
@@ -82,6 +87,7 @@ export async function createPartner(formData: FormData): Promise<PartnerFormStat
 }
 
 export async function updatePartner(id: number, formData: FormData): Promise<PartnerFormState> {
+  await requirePermission("partners:write");
   const raw = {
     name: formData.get("name") as string,
     email: formData.get("email") as string,
@@ -118,6 +124,7 @@ export async function updatePartner(id: number, formData: FormData): Promise<Par
 }
 
 export async function deletePartner(id: number): Promise<PartnerFormState> {
+  await requirePermission("partners:write");
   const [deleted] = await db.delete(partners).where(eq(partners.id, id)).returning();
   if (!deleted) {
     return { success: false, error: "Partner nem található" };

@@ -87,11 +87,12 @@ CREATE TABLE IF NOT EXISTS budgets (
 CREATE INDEX IF NOT EXISTS idx_budgets_project_id ON budgets(project_id);
 
 -- ============================================================
--- 5. VERSIONS (Verziók – önreferenciáló DAG a verziófa számára)
+-- 5. VERSIONS (Verziók – önreferenciáló fa a származás jelölésére)
 -- ============================================================
 CREATE TABLE IF NOT EXISTS versions (
     id            BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     budget_id     BIGINT NOT NULL REFERENCES budgets(id) ON DELETE CASCADE,
+    -- Származás: melyik verzióból készült. A tartalom NEM öröklődik.
     parent_id     BIGINT REFERENCES versions(id) ON DELETE RESTRICT,
     version_name  TEXT NOT NULL,
     import_issues JSONB,
@@ -102,7 +103,8 @@ CREATE INDEX IF NOT EXISTS idx_versions_budget_id ON versions(budget_id);
 CREATE INDEX IF NOT EXISTS idx_versions_parent_id ON versions(parent_id);
 
 -- ============================================================
--- 6. BUDGET ITEMS (Költségvetési tételek – delta store)
+-- 6. BUDGET ITEMS (Költségvetési tételek)
+-- Minden verzió a saját TELJES tétellistáját tárolja (pillanatkép).
 -- ============================================================
 CREATE TABLE IF NOT EXISTS budget_items (
     id                   BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -117,19 +119,19 @@ CREATE TABLE IF NOT EXISTS budget_items (
     material_unit_price  NUMERIC(15, 2) NOT NULL DEFAULT 0,
     fee_unit_price       NUMERIC(15, 2) NOT NULL DEFAULT 0,
     notes                TEXT NOT NULL DEFAULT '',
-    is_deleted           BOOLEAN NOT NULL DEFAULT FALSE
+    -- Alternatív tétel esetén az eredeti tétel kódja (lásd 006)
+    alternative_of_item_code UUID
 );
 
-CREATE INDEX IF NOT EXISTS idx_budget_items_version_id   ON budget_items(version_id);
-CREATE INDEX IF NOT EXISTS idx_budget_items_item_code    ON budget_items(item_code);
-CREATE INDEX IF NOT EXISTS idx_budget_items_version_item ON budget_items(version_id, item_code);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_budget_items_version_item ON budget_items(version_id, item_code);
+CREATE INDEX IF NOT EXISTS idx_budget_items_item_code          ON budget_items(item_code);
 
 -- Fejezet-hivatkozás tételenként (nullable – ha nincs fejezetbe sorolva)
 ALTER TABLE budget_items ADD COLUMN IF NOT EXISTS section_code UUID;
 CREATE INDEX IF NOT EXISTS idx_budget_items_section_code ON budget_items(section_code);
 
 -- ============================================================
--- 7. BUDGET SECTIONS (Fejezetek – hierarchikus delta store)
+-- 7. BUDGET SECTIONS (Fejezetek – verziónként teljes lista)
 -- ============================================================
 CREATE TABLE IF NOT EXISTS budget_sections (
     id                   BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -139,12 +141,11 @@ CREATE TABLE IF NOT EXISTS budget_sections (
     -- Szülő fejezet kódja (nullable – gyökérfejezeteknél NULL)
     parent_section_code  UUID,
     name                 TEXT NOT NULL,
-    sequence_no          INTEGER NOT NULL DEFAULT 0,
-    is_deleted           BOOLEAN NOT NULL DEFAULT FALSE
+    sequence_no          INTEGER NOT NULL DEFAULT 0
 );
 
-CREATE INDEX IF NOT EXISTS idx_budget_sections_version_id   ON budget_sections(version_id);
-CREATE INDEX IF NOT EXISTS idx_budget_sections_section_code ON budget_sections(section_code);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_budget_sections_version_section ON budget_sections(version_id, section_code);
+CREATE INDEX IF NOT EXISTS idx_budget_sections_section_code          ON budget_sections(section_code);
 
 -- ============================================================
 -- HASZNOS NÉZETEK
@@ -192,7 +193,7 @@ FROM quotes q
 JOIN projects p   ON p.id = q.project_id
 LEFT JOIN partners pt ON pt.id = q.offerer_id;
 
--- Verzió összesítő nézet: tétel és összegzés
+-- Verzió összesítő nézet: tétel és összegzés (alternatív tételek nélkül)
 CREATE OR REPLACE VIEW v_version_totals AS
 SELECT
     v.id             AS version_id,
@@ -201,9 +202,9 @@ SELECT
     b.name           AS budget_name,
     p.project_code,
     p.name           AS project_name,
-    COUNT(bi.id) FILTER (WHERE NOT bi.is_deleted)                                 AS item_count,
+    COUNT(bi.id) FILTER (WHERE bi.alternative_of_item_code IS NULL)               AS item_count,
     SUM((bi.material_unit_price + bi.fee_unit_price) * bi.quantity)
-        FILTER (WHERE NOT bi.is_deleted)                                           AS total_price
+        FILTER (WHERE bi.alternative_of_item_code IS NULL)                         AS total_price
 FROM versions v
 JOIN budgets b   ON b.id = v.budget_id
 JOIN projects p  ON p.id = b.project_id

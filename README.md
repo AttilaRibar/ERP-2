@@ -21,9 +21,15 @@ SUPABASE_SECRET_KEY=sb_secret_...
 
 NEXT_PUBLIC_APP_URL=http://localhost:3000
 
-# Subcontractor settle portal session signing key
+# Subcontractor settle portal session signing key — REQUIRED in production
 SETTLE_JWT_SECRET=<random 32+ char string>
 ```
+
+`SETTLE_JWT_SECRET` must be at least 32 characters in production. Without it
+the subcontractor portal refuses every sign-in and session (fail closed) —
+there is deliberately no built-in fallback, because a published default key
+would let anyone forge a session for any contract. Generate one with
+`openssl rand -base64 48`.
 
 The legacy key names `NEXT_PUBLIC_SUPABASE_ANON_KEY` and
 `SUPABASE_SERVICE_ROLE_KEY` are still accepted. Never expose the secret
@@ -63,7 +69,15 @@ UPDATE auth.users
  WHERE email = 'user@example.com';
 ```
 
-The user has to sign in again for a role change to take effect. In development,
+The user has to sign in again for a role change to take effect.
+
+Every Server Action starts with `requirePermission("<module>:<read|write>")`
+(or a helper that calls it). The check reads the roles from the verified
+Supabase access token in the session cookie (`getClaims()`), never from
+request headers; `proxy.ts` also strips any client-sent `x-user-*` /
+`x-settle-*` header. A user without roles gets `FORBIDDEN` in production, so
+assign roles before giving someone access. New Server Actions must call
+`requirePermission` as their first statement. In development,
 a signed-in user with no roles is treated as `erp-admin`.
 
 ### Storage
@@ -79,6 +93,50 @@ SQL files live in `db/migrations/`, with a matching runner in `scripts/`:
 ```bash
 DATABASE_URL=... node scripts/migrate-018.mjs
 ```
+
+### Budget versions (költségvetés-verziók)
+
+Every version stores its **complete** item and section list (full snapshot).
+`versions.parent_id` only records which version a new one was derived from;
+reading a version is a plain `WHERE version_id = ?`. The same physical item
+keeps the same `item_code` across versions — the import recognises rows of the
+parent version (tételszám, megnevezés, fejezet) in `lib/budget/item-matcher.ts`,
+and the comparison engine (`lib/budget/compare.ts`) pairs items by that code.
+
+Typical flow: szerződött (`contracted`) → árazatlan kiírás (`unpriced`, child of
+the contracted one) → alvállalkozói ajánlatok (`offer`, imported with the
+unpriced version as parent). Offer vs. unpriced shows quantity / text changes,
+new and missing items and the items left without a price; offer vs. contracted
+shows unit-price and total differences.
+
+Migration 019 converts the earlier delta storage (changed rows + `is_deleted`
+tombstones) into full snapshots. Run it together with deploying this version —
+the previous code still reads `is_deleted`:
+
+```bash
+DATABASE_URL=... node scripts/migrate-019.mjs
+```
+
+The script is idempotent (it skips when `budget_items.is_deleted` no longer
+exists) and prints item counts and totals per version.
+
+### Data API lock-down (migration 020)
+
+The app reads and writes the database only on the server, through Drizzle and
+`DATABASE_URL`; the browser uses the Supabase client for sign-in only. Migration
+020 therefore enables RLS on every `public` table (no policies), switches the
+views to `security_invoker`, and revokes all `anon` / `authenticated`
+privileges, so the publishable key cannot read or change ERP data through the
+Supabase Data API. The `postgres` role used by `DATABASE_URL` owns the tables
+and bypasses RLS, so the app is unaffected.
+
+```bash
+DATABASE_URL=... node scripts/migrate-020.mjs
+```
+
+The script is idempotent and fails if any table or view is still reachable by
+the Data API roles. Any future table in `public` must also get
+`ENABLE ROW LEVEL SECURITY`.
 
 ## AI Provider
 

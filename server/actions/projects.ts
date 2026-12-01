@@ -1,5 +1,7 @@
 "use server";
 
+
+import { requirePermission } from "@/lib/auth/permissions";
 import { db } from "@/lib/db";
 import { projects, partners } from "@/lib/db/schema";
 import { eq, ilike, or } from "drizzle-orm";
@@ -22,6 +24,7 @@ export type ProjectFormState = {
 };
 
 export async function getProjects(search?: string, statusFilter?: string) {
+  await requirePermission("projects:read");
   const rows = await db
     .select({
       id: projects.id,
@@ -53,6 +56,7 @@ export async function getProjects(search?: string, statusFilter?: string) {
 }
 
 export async function getProjectById(id: number) {
+  await requirePermission("projects:read");
   const [result] = await db
     .select({
       id: projects.id,
@@ -73,6 +77,7 @@ export async function getProjectById(id: number) {
 }
 
 export async function createProject(formData: FormData): Promise<ProjectFormState> {
+  await requirePermission("projects:write");
   const raw = {
     name: formData.get("name") as string,
     startDate: formData.get("startDate") as string,
@@ -104,6 +109,7 @@ export async function createProject(formData: FormData): Promise<ProjectFormStat
 }
 
 export async function updateProject(id: number, formData: FormData): Promise<ProjectFormState> {
+  await requirePermission("projects:write");
   const raw = {
     name: formData.get("name") as string,
     startDate: formData.get("startDate") as string,
@@ -140,6 +146,7 @@ export async function updateProject(id: number, formData: FormData): Promise<Pro
 }
 
 export async function deleteProject(id: number): Promise<ProjectFormState> {
+  await requirePermission("projects:write");
   const [deleted] = await db.delete(projects).where(eq(projects.id, id)).returning();
   if (!deleted) {
     return { success: false, error: "Projekt nem található" };
@@ -150,6 +157,7 @@ export async function deleteProject(id: number): Promise<ProjectFormState> {
 
 /** For dropdowns */
 export async function getClientsForSelect() {
+  await requirePermission("partners:read");
   return db
     .select({ id: partners.id, name: partners.name })
     .from(partners)
@@ -159,6 +167,7 @@ export async function getClientsForSelect() {
 
 /** For the global project selector */
 export async function getProjectsForSelect() {
+  await requirePermission("projects:read");
   return db
     .select({
       id: projects.id,

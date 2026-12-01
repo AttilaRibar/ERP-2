@@ -1,5 +1,7 @@
 "use server";
 
+
+import { requirePermission } from "@/lib/auth/permissions";
 import { db } from "@/lib/db";
 import { budgets, projects } from "@/lib/db/schema";
 import { eq, ilike, or, and } from "drizzle-orm";
@@ -18,6 +20,7 @@ export type BudgetFormState = {
 };
 
 export async function getBudgets(search?: string, projectFilter?: string) {
+  await requirePermission("budgets:read");
   const conditions = [];
 
   if (search) {
@@ -48,6 +51,7 @@ export async function getBudgets(search?: string, projectFilter?: string) {
 }
 
 export async function getBudgetById(id: number) {
+  await requirePermission("budgets:read");
   const [result] = await db
     .select({
       id: budgets.id,
@@ -64,6 +68,7 @@ export async function getBudgetById(id: number) {
 }
 
 export async function createBudget(formData: FormData): Promise<BudgetFormState> {
+  await requirePermission("budgets:write");
   const raw = {
     projectId: Number(formData.get("projectId")),
     name: formData.get("name") as string,
@@ -87,6 +92,7 @@ export async function createBudget(formData: FormData): Promise<BudgetFormState>
 }
 
 export async function updateBudget(id: number, formData: FormData): Promise<BudgetFormState> {
+  await requirePermission("budgets:write");
   const raw = {
     projectId: Number(formData.get("projectId")),
     name: formData.get("name") as string,
@@ -115,6 +121,7 @@ export async function updateBudget(id: number, formData: FormData): Promise<Budg
 }
 
 export async function deleteBudget(id: number): Promise<BudgetFormState> {
+  await requirePermission("budgets:write");
   const [deleted] = await db.delete(budgets).where(eq(budgets.id, id)).returning();
   if (!deleted) {
     return { success: false, error: "Költségvetés nem található" };

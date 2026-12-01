@@ -1,5 +1,7 @@
 "use server";
 
+
+import { requirePermission } from "@/lib/auth/permissions";
 import { db } from "@/lib/db";
 import {
   costScenarios,
@@ -139,6 +141,7 @@ export async function getScenarios(
   search?: string,
   projectFilter?: number
 ): Promise<ScenarioInfo[]> {
+  await requirePermission("budgets:read");
   const result = await db.execute(sql`
     SELECT
       cs.id,
@@ -175,6 +178,7 @@ export async function getScenarios(
 }
 
 export async function getScenarioById(id: number): Promise<ScenarioDetail | null> {
+  await requirePermission("budgets:read");
   const [scenario] = await db
     .select({
       id: costScenarios.id,
@@ -230,6 +234,7 @@ export async function getScenarioById(id: number): Promise<ScenarioDetail | null
 export async function getAvailableVersionsForProject(
   projectId: number
 ): Promise<AvailableVersion[]> {
+  await requirePermission("budgets:read");
   const result = await db
     .select({
       id: versions.id,
@@ -257,6 +262,7 @@ export async function getAvailableVersionsForProject(
 export async function getProjectsList(): Promise<
   { id: number; name: string; projectCode: string | null }[]
 > {
+  await requirePermission("projects:read");
   return db
     .select({
       id: projects.id,
@@ -273,6 +279,7 @@ export async function createScenario(
   data: { name: string; description?: string; projectId: number },
   layers: { versionId: number; layerOrder: number; label: string; priceComponent?: PriceComponent; useCheapestAlternative?: boolean }[]
 ): Promise<{ success: boolean; data?: ScenarioDetail; error?: string }> {
+  await requirePermission("budgets:write");
   const parsed = ScenarioSchema.safeParse(data);
   if (!parsed.success) return { success: false, error: parsed.error.issues[0].message };
 
@@ -316,6 +323,7 @@ export async function updateScenario(
   data: { name: string; description?: string; projectId: number },
   layers: { versionId: number; layerOrder: number; label: string; priceComponent?: PriceComponent; useCheapestAlternative?: boolean }[]
 ): Promise<{ success: boolean; data?: ScenarioDetail; error?: string }> {
+  await requirePermission("budgets:write");
   const parsed = ScenarioSchema.safeParse(data);
   if (!parsed.success) return { success: false, error: parsed.error.issues[0].message };
 
@@ -361,6 +369,7 @@ export async function updateScenario(
 export async function deleteScenario(
   id: number
 ): Promise<{ success: boolean; error?: string }> {
+  await requirePermission("budgets:write");
   await db.delete(costScenarioLayers).where(eq(costScenarioLayers.scenarioId, id));
   await db.delete(costScenarios).where(eq(costScenarios.id, id));
   return { success: true };
@@ -372,6 +381,7 @@ export async function resolveScenario(
   scenarioId: number,
   optimization?: OptimizationOptions
 ): Promise<ResolvedScenarioResult | null> {
+  await requirePermission("budgets:read");
   const detail = await getScenarioById(scenarioId);
   if (!detail || detail.layers.length === 0) return null;
 

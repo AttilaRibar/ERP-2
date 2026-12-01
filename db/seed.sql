@@ -98,8 +98,11 @@ INSERT INTO versions (budget_id, parent_id, version_name) VALUES
 (5, NULL, 'v1.0 – Tervezési fázis');            -- id=9
 
 -- ============================================================
--- BUDGET ITEMS (Tételek – delta store)
--- item_code UUID alapján követjük a változásokat verziókon át
+-- BUDGET ITEMS (Tételek)
+-- Minden verzió a teljes tétellistáját tárolja. Az alábbiakban a gyerek-
+-- verzióknál csak az eltérő / új tételek szerepelnek, a változatlanokat a
+-- fájl végén lévő blokk másolja át a szülőből.
+-- item_code UUID azonosítja ugyanazt a tételt a verziókon át
 -- ============================================================
 
 -- -------------------------------------------------------
@@ -250,23 +253,14 @@ INSERT INTO budget_items (version_id, item_code, sequence_no, item_number, name,
 INSERT INTO budget_items (version_id, item_code, sequence_no, item_number, name,
     quantity, unit, material_unit_price, fee_unit_price, notes) VALUES
 
--- Meglévő tétel törlése (megrendelő visszamondta az automatika nélkülit)
-(8, 'd1000000-0000-0000-0000-000000000006',  60, '4.1', 'Szekcionált ipari kapu 5×5m',
-      12.0000, 'db',  850000.00, 120000.00, 'TÖRÖLVE – kiváltva automata kapukkal'),
-
--- Új tétel: automata ipari kapu
+-- A 4.1 tétel (automatika nélküli kapu) kimarad ebből a verzióból,
+-- helyette: automata ipari kapu
 (8, 'd1000000-0000-0000-0000-000000000007',  60, '4.1b', 'Szekcionált ipari kapu – automata nyitással',
       12.0000, 'db', 1150000.00, 145000.00, 'Pótmunka: automata meghajtás megrendelői kérésre'),
 
 -- Új tétel: tűzjelző rendszer (pótmunka)
 (8, 'd1000000-0000-0000-0000-000000000008',  70, '5.1', 'Tűzjelző rendszer – analóg-címzett',
        1.0000, 'rend', 4800000.00, 620000.00, 'EN 54 tanúsított');
-
--- Az előző verziós 4.1 tétel logikai törlése
-UPDATE budget_items
-SET is_deleted = TRUE
-WHERE version_id = 8
-  AND item_code  = 'd1000000-0000-0000-0000-000000000006';
 
 -- -------------------------------------------------------
 -- Version 9: M7 Ipari Csarnok – v1.0 Tervezési
@@ -297,6 +291,34 @@ INSERT INTO budget_items (version_id, item_code, sequence_no, item_number, name,
 
 (9, 'e1000000-0000-0000-0000-000000000008',  80, '4.2', 'Acél tolókapuk – tehergépjármű-forgalom',
        4.0000, 'db',  980000.00, 130000.00, '');
+
+-- -------------------------------------------------------
+-- Gyerekverziók kiegészítése teljes pillanatképpé:
+-- a szülő minden olyan tétele átkerül, amelyet a gyerek nem ír felül
+-- és nem hagy ki kifejezetten (v1.1 OTP: a 4.1 kapu kimarad).
+-- -------------------------------------------------------
+DO $$
+DECLARE v RECORD;
+BEGIN
+  FOR v IN SELECT id, parent_id FROM versions WHERE parent_id IS NOT NULL ORDER BY id LOOP
+    INSERT INTO budget_sections (version_id, section_code, parent_section_code, name, sequence_no)
+    SELECT v.id, p.section_code, p.parent_section_code, p.name, p.sequence_no
+    FROM budget_sections p
+    WHERE p.version_id = v.parent_id
+      AND NOT EXISTS (SELECT 1 FROM budget_sections c
+                      WHERE c.version_id = v.id AND c.section_code = p.section_code);
+
+    INSERT INTO budget_items (version_id, item_code, sequence_no, item_number, name, quantity, unit,
+                              material_unit_price, fee_unit_price, notes, section_code, alternative_of_item_code)
+    SELECT v.id, p.item_code, p.sequence_no, p.item_number, p.name, p.quantity, p.unit,
+           p.material_unit_price, p.fee_unit_price, p.notes, p.section_code, p.alternative_of_item_code
+    FROM budget_items p
+    WHERE p.version_id = v.parent_id
+      AND NOT EXISTS (SELECT 1 FROM budget_items c
+                      WHERE c.version_id = v.id AND c.item_code = p.item_code)
+      AND NOT (v.id = 8 AND p.item_code = 'd1000000-0000-0000-0000-000000000006');
+  END LOOP;
+END $$;
 
 COMMIT;
 

@@ -144,12 +144,21 @@ export function createReadTools(context: AgentToolContext) {
         const changed = comparison.items.filter((item) => item.status === "changed").length;
         const added = comparison.items.filter((item) => item.status === "added").length;
         const removed = comparison.items.filter((item) => item.status === "removed").length;
+        const unpriced = comparison.items.filter((item) => item.unpricedA || item.unpricedB).length;
+        const impact = (item: (typeof comparison.items)[number]) =>
+          Math.abs((item.materialDelta ?? 0) + (item.feeDelta ?? 0));
+        const largestExamples = comparison.items
+          .filter((item) => item.status !== "unchanged" || item.unpricedA || item.unpricedB)
+          .sort((a, b) => impact(b) - impact(a))
+          .slice(0, 25);
         return JSON.stringify({
-          summary: { changed, added, removed, totalItems: comparison.items.length },
+          summary: { changed, added, removed, unpriced, totalItems: comparison.items.length },
           totalA: comparison.totalA,
           totalB: comparison.totalB,
+          versionTypeA: comparison.versionTypeA,
+          versionTypeB: comparison.versionTypeB,
           ignorePrice: comparison.ignorePrice,
-          largestExamples: comparison.items.slice(0, 25),
+          largestExamples,
         });
       },
       {

@@ -64,15 +64,27 @@ function getColor(idx: number) {
   return VERSION_COLORS[idx % VERSION_COLORS.length];
 }
 
-// Find which version index has the minimum value (cheapest)
-// When skipZero=true, 0 values are excluded from the comparison
-function findCheapestIdx(values: number[], skipZero = false): number {
+// Find which version index has the minimum value (cheapest).
+// When skipZero=true, 0 values are excluded from the comparison.
+// `eligible` excludes versions entirely — e.g. an unpriced tender (total 0)
+// is never "the cheapest offer". Returns -1 when nothing qualifies.
+function findCheapestIdx(
+  values: number[],
+  skipZero = false,
+  eligible?: (idx: number) => boolean,
+): number {
   let minIdx = -1;
   for (let i = 0; i < values.length; i++) {
+    if (eligible && !eligible(i)) continue;
     if (skipZero && values[i] === 0) continue;
     if (minIdx === -1 || values[i] < values[minIdx]) minIdx = i;
   }
-  return minIdx === -1 ? 0 : minIdx;
+  return minIdx;
+}
+
+/** A version with no price at all (unpriced tender) takes no part in "cheapest". */
+function isPricedVersion(v: MultiVersionEntry): boolean {
+  return v.totalCombined !== 0;
 }
 
 // ---- Overview Cards ----
@@ -90,12 +102,15 @@ function OverviewView({
   orderedVersions: VersionEntry[];
   referenceVersionIdx: number | null;
 }) {
-  void result;
   const visible = orderedVersions.filter((x) => !hiddenVersionIdxs.has(x.originalIdx));
+  // Items present in at least one compared version but missing from this one
+  const missingCountByIdx = (idx: number) =>
+    result.items.filter((item) => !item.isAlternative && item.perVersion[idx] === null).length;
   const versions = visible.map((x) => x.version);
-  const cheapestCombinedPos = findCheapestIdx(versions.map((v) => v.totalCombined), skipZero);
-  const cheapestMaterialPos = findCheapestIdx(versions.map((v) => v.totalMaterial), skipZero);
-  const cheapestFeePos = findCheapestIdx(versions.map((v) => v.totalFee), skipZero);
+  const priced = (i: number) => isPricedVersion(versions[i]);
+  const cheapestCombinedPos = findCheapestIdx(versions.map((v) => v.totalCombined), skipZero, priced);
+  const cheapestMaterialPos = findCheapestIdx(versions.map((v) => v.totalMaterial), skipZero, priced);
+  const cheapestFeePos = findCheapestIdx(versions.map((v) => v.totalFee), skipZero, priced);
   const refEntry = referenceVersionIdx !== null ? visible.find((x) => x.originalIdx === referenceVersionIdx) ?? null : null;
 
   // Percentage bars relative to max
@@ -163,6 +178,20 @@ function OverviewView({
                   </div>
                 </div>
                 <div className="text-[10px] text-[var(--slate-400)]">{v.itemCount} tétel</div>
+                {(() => {
+                  const missing = missingCountByIdx(originalIdx);
+                  if (v.unpricedCount === 0 && missing === 0) return null;
+                  return (
+                    <div
+                      className="text-[10px] font-medium text-orange-700 bg-orange-50 border border-orange-200 rounded px-1.5 py-0.5"
+                      title="Az összeg hiányos lehet: ezeket a tételeket az ajánlat nem árazta, vagy nem tartalmazza"
+                    >
+                      {v.unpricedCount > 0 && <>{v.unpricedCount} nem árazott</>}
+                      {v.unpricedCount > 0 && missing > 0 && " · "}
+                      {missing > 0 && <>{missing} hiányzó tétel</>}
+                    </div>
+                  );
+                })()}
               </div>
             </div>
           );
@@ -247,6 +276,8 @@ function OverviewView({
                 const diffPct = cheapestTotal > 0 ? (diff / cheapestTotal) * 100 : 0;
                 diffCell = isCheapest ? (
                   <span className="text-green-700 font-semibold">—</span>
+                ) : cheapestCombinedPos === -1 || !isPricedVersion(v) ? (
+                  <span className="text-[var(--slate-400)]">{isPricedVersion(v) ? "—" : "nem árazott"}</span>
                 ) : (
                   <span className="text-red-600 font-medium">
                     +{fmtDetailed(diff)} ({diffPct.toFixed(1)}%)
@@ -397,7 +428,7 @@ function SectionRow({
   // Only compare versions that actually have this section
   const existingValues = sectionValues
     .map((sv, i) => ({ val: mainSv(sv), idx: i, exists: sv.exists }))
-    .filter((x) => x.exists && (!skipZero || x.val !== 0));
+    .filter((x) => x.exists && isPricedVersion(visibleEntries[x.idx].version) && (!skipZero || x.val !== 0));
   const cheapestDisplayPos =
     existingValues.length > 0
       ? existingValues.reduce((min, cur) => (cur.val < min.val ? cur : min)).idx
@@ -703,7 +734,7 @@ function SectionsView({
                     : priceField === "fee"
                     ? v.totalFee
                     : v.totalCombined;
-                const cheapestPos = findCheapestIdx(versions.map(getVersionTotal), skipZero);
+                const cheapestPos = findCheapestIdx(versions.map(getVersionTotal), skipZero, (i) => isPricedVersion(versions[i]));
                 const refEntry =
                   referenceVersionIdx !== null
                     ? visibleEntries.find((x) => x.originalIdx === referenceVersionIdx) ?? null
@@ -1063,7 +1094,8 @@ function ItemRow({
 
   const existingVals = values
     .map((v, i) => (v ? { val: v.total, i } : null))
-    .filter((x): x is { val: number; i: number } => x !== null && (!skipZero || x.val !== 0));
+    .filter((x): x is { val: number; i: number } =>
+      x !== null && isPricedVersion(visibleEntries[x.i].version) && (!skipZero || x.val !== 0));
 
   if (skipZero && existingVals.length === 0) return null;
 

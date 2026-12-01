@@ -1,8 +1,10 @@
 "use server";
 
+
+import { requirePermission } from "@/lib/auth/permissions";
 import { db } from "@/lib/db";
-import { budgetItems, versions, budgets, projects, partners } from "@/lib/db/schema";
-import { eq, ilike, or, and, sql } from "drizzle-orm";
+import { budgetItems, budgetSections, versions, budgets, projects, partners } from "@/lib/db/schema";
+import { eq, ilike, or, and, inArray } from "drizzle-orm";
 
 export interface ItemSearchRow {
   id: number;
@@ -59,50 +61,24 @@ async function getSectionPathsByVersion(
   const pathsByVersion = new Map<number, Map<string, string>>();
   if (uniqueVersionIds.length === 0) return pathsByVersion;
 
-  const versionIdsSql = sql.join(
-    uniqueVersionIds.map((versionId) => sql`${versionId}`),
-    sql`, `,
-  );
-
-  const result = await db.execute(sql`
-    WITH RECURSIVE target_versions(target_version_id) AS (
-      SELECT unnest(ARRAY[${versionIdsSql}]::bigint[])
-    ),
-    ancestors(target_version_id, id, parent_id, depth) AS (
-      SELECT tv.target_version_id, v.id, v.parent_id, 0 AS depth
-      FROM target_versions tv
-      JOIN versions v ON v.id = tv.target_version_id
-      UNION ALL
-      SELECT a.target_version_id, v.id, v.parent_id, a.depth + 1
-      FROM versions v
-      JOIN ancestors a ON v.id = a.parent_id
-    ),
-    ranked_sections AS (
-      SELECT
-        a.target_version_id,
-        bs.section_code,
-        bs.parent_section_code,
-        bs.name,
-        bs.is_deleted,
-        ROW_NUMBER() OVER (
-          PARTITION BY a.target_version_id, bs.section_code
-          ORDER BY a.depth ASC
-        ) AS rn
-      FROM budget_sections bs
-      JOIN ancestors a ON bs.version_id = a.id
-    )
-    SELECT target_version_id, section_code, parent_section_code, name
-    FROM ranked_sections
-    WHERE rn = 1 AND NOT is_deleted
-  `);
+  // Every version stores its full section list — no ancestor walk needed.
+  const rows = await db
+    .select({
+      versionId: budgetSections.versionId,
+      sectionCode: budgetSections.sectionCode,
+      parentSectionCode: budgetSections.parentSectionCode,
+      name: budgetSections.name,
+    })
+    .from(budgetSections)
+    .where(inArray(budgetSections.versionId, uniqueVersionIds));
 
   const sectionsByVersion = new Map<number, Map<string, SectionPathRow>>();
-  for (const row of result as unknown as Record<string, unknown>[]) {
-    const targetVersionId = Number(row.target_version_id);
+  for (const row of rows) {
+    const targetVersionId = row.versionId;
     const section: SectionPathRow = {
-      sectionCode: String(row.section_code),
-      parentSectionCode: row.parent_section_code ? String(row.parent_section_code) : null,
-      name: String(row.name),
+      sectionCode: row.sectionCode,
+      parentSectionCode: row.parentSectionCode ?? null,
+      name: row.name,
     };
 
     const sections = sectionsByVersion.get(targetVersionId) ?? new Map<string, SectionPathRow>();
@@ -126,7 +102,8 @@ async function getSectionPathsByVersion(
  * Search budget items across all projects/budgets/versions.
  * Supports optional scoping filters (all optional).
  * Pre-filters with ILIKE; client-side handles fuzzy scoring.
- * Max 400 results returned to keep payload manageable.
+ * Every version stores its full item list, so one item appears once per
+ * version it is in; the UI groups occurrences by item code. Max 1000 rows.
  */
 export async function searchBudgetItems(
   query: string,
@@ -134,6 +111,7 @@ export async function searchBudgetItems(
   budgetId?: number | null,
   versionId?: number | null,
 ): Promise<ItemSearchRow[]> {
+  await requirePermission("budget-items:read");
   const q = query.trim();
   if (q.length < 2) return [];
 
@@ -144,7 +122,6 @@ export async function searchBudgetItems(
       ilike(budgetItems.itemNumber, pattern),
       ilike(budgetItems.name, pattern),
     )!,
-    eq(budgetItems.isDeleted, false),
   ];
 
   if (versionId) {
@@ -183,7 +160,7 @@ export async function searchBudgetItems(
     .leftJoin(partners, eq(versions.partnerId, partners.id))
     .where(and(...conditions))
     .orderBy(budgetItems.itemNumber, budgetItems.name)
-    .limit(400);
+    .limit(1000);
 
   const sectionPathsByVersion = await getSectionPathsByVersion(
     rows.map((row) => Number(row.versionId)),

@@ -28,6 +28,7 @@ import {
 import { parseExcelBuffer, type ExcelParseResult, type ParseIssue, type ParsedBudgetItem } from "@/lib/import/excel-parser";
 import { mapParsedDataToBudget, type MappedBudgetData } from "@/lib/import/budget-mapper";
 import { importVersionWithItems } from "@/server/actions/import";
+import type { MatchSummary } from "@/lib/budget/item-matcher";
 import {
   uploadImportedVersionFiles,
   getVersionFiles,
@@ -425,6 +426,7 @@ export function ImportPanel({ budgetId, onClose, onImported, restoreVersionId, r
   // Import state
   const [importError, setImportError] = useState<string | null>(null);
   const [importedVersion, setImportedVersion] = useState<VersionInfo | null>(null);
+  const [matchSummary, setMatchSummary] = useState<MatchSummary | null>(null);
   const [filteredResult, setFilteredResult] = useState<ExcelParseResult | null>(null);
   const [mappedData, setMappedData] = useState<MappedBudgetData | null>(null);
   const [importIssues, setImportIssues] = useState<VersionImportIssues>(buildEmptyImportIssues());
@@ -777,6 +779,7 @@ export function ImportPanel({ budgetId, onClose, onImported, restoreVersionId, r
           }
         }
         setImportedVersion(result.data);
+        setMatchSummary(result.matchSummary ?? null);
         setStep("done");
       } else {
         setImportError(result.error ?? "Ismeretlen hiba");
@@ -996,6 +999,17 @@ export function ImportPanel({ budgetId, onClose, onImported, restoreVersionId, r
               <div>Díj: <strong className="text-[var(--slate-600)]">{fmt(filteredResult.totals.feeTotal)} Ft</strong></div>
               <div>Összesen: <strong className="text-[var(--indigo-600)]">{fmt(filteredResult.totals.materialTotal + filteredResult.totals.feeTotal)} Ft</strong></div>
             </div>
+            {matchSummary && (
+              <div className="px-3 py-2 rounded-lg bg-[var(--slate-50)] border border-[var(--slate-200)] text-xs text-[var(--slate-600)] text-center max-w-md">
+                <div className="font-medium text-[var(--slate-700)] mb-0.5">Tételazonosítás a szülő verzióval</div>
+                <span className="text-[var(--emerald-700)] font-semibold">{matchSummary.matchedItems}</span> tétel azonosítva,{" "}
+                <span className="text-green-700 font-semibold">{matchSummary.newItems}</span> új tétel,{" "}
+                <span className="text-red-700 font-semibold">{matchSummary.missingItems}</span> szülő-tétel hiányzik az importból.
+                {matchSummary.missingItems > 0 && (
+                  <div className="text-[var(--slate-400)] mt-0.5">A részleteket a verzió-összehasonlítás mutatja.</div>
+                )}
+              </div>
+            )}
             {hasImportIssues(importIssues) && (
               <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-700">
                 <AlertTriangle size={13} />
@@ -1850,6 +1864,12 @@ function TargetStep({
               </option>
             ))}
           </select>
+        )}
+        {hasVersions && (
+          <p className="mt-1 text-[10px] text-[var(--slate-400)]">
+            Az importált tételeket a szülő verzió tételeihez azonosítjuk (tételszám, megnevezés, fejezet alapján).
+            Alvállalkozói ajánlatnál a kiküldött árazatlan verziót válaszd.
+          </p>
         )}
       </div>
 

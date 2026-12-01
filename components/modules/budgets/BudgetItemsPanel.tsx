@@ -324,7 +324,6 @@ export function BudgetItemsPanel({
   const [editingCode, setEditingCode] = useState<string | null>(null);
   const [editForm, setEditForm] = useState<Partial<ReconstructedItem>>({});
   const [showAddForm, setShowAddForm] = useState(false);
-  const [isLeaf, setIsLeaf] = useState(true);
   const [showNewVersionDialog, setShowNewVersionDialog] = useState(false);
   const [newVersionName, setNewVersionName] = useState("");
   const [showScaleDialog, setShowScaleDialog] = useState(false);
@@ -371,7 +370,6 @@ export function BudgetItemsPanel({
       getVersionsByBudgetId(budgetId),
     ]);
     const currentVersion = versionsList.find((v) => v.id === versionId);
-    setIsLeaf(currentVersion ? !currentVersion.hasChildren : true);
     setVersionNotes(currentVersion?.notes ?? null);
     setVersionImportIssues(currentVersion?.importIssues ?? null);
     setOriginalItems(items);
@@ -561,22 +559,24 @@ export function BudgetItemsPanel({
     return withAlts;
   }, [workingItems, workingSections, collapsedSections, searchQuery, showAllAlts, expandedAlts, altsMap]);
 
+  // Alternatives are options, not extra scope — keep them out of the totals
+  // (same rule as the section totals and the comparison engine).
   const materialTotal = useMemo(
-    () => workingItems.reduce((sum, i) => sum + i.quantity * i.materialUnitPrice, 0),
+    () => workingItems.reduce((sum, i) => (i.alternativeOfItemCode ? sum : sum + i.quantity * i.materialUnitPrice), 0),
     [workingItems]
   );
   const feeTotal = useMemo(
-    () => workingItems.reduce((sum, i) => sum + i.quantity * i.feeUnitPrice, 0),
+    () => workingItems.reduce((sum, i) => (i.alternativeOfItemCode ? sum : sum + i.quantity * i.feeUnitPrice), 0),
     [workingItems]
   );
   const grandTotal = materialTotal + feeTotal;
 
   const sourceMaterialTotal = useMemo(
-    () => originalItems.reduce((sum, item) => sum + item.quantity * item.materialUnitPrice, 0),
+    () => originalItems.reduce((sum, item) => (item.alternativeOfItemCode ? sum : sum + item.quantity * item.materialUnitPrice), 0),
     [originalItems]
   );
   const sourceFeeTotal = useMemo(
-    () => originalItems.reduce((sum, item) => sum + item.quantity * item.feeUnitPrice, 0),
+    () => originalItems.reduce((sum, item) => (item.alternativeOfItemCode ? sum : sum + item.quantity * item.feeUnitPrice), 0),
     [originalItems]
   );
   const sourceGrandTotal = sourceMaterialTotal + sourceFeeTotal;
@@ -1111,11 +1111,6 @@ export function BudgetItemsPanel({
           </span>
         )}
         <ImportIssuesIndicator issues={versionImportIssues} />
-        {!isLeaf && (
-          <span className="text-[10px] px-1.5 py-[1px] rounded bg-[var(--amber-100)] text-[var(--amber-900)]" title="Ennek a verziónak vannak gyerekverzióit — módosítások csak új verzióba menthetők">
-            szülő verzió
-          </span>
-        )}
         <div className="flex-1" />
         <div className="relative">
           <Search className="absolute left-2 top-1/2 -translate-y-1/2 text-[var(--slate-400)]" size={12} />
@@ -1192,16 +1187,14 @@ export function BudgetItemsPanel({
             <Undo2 size={11} />
             Elvetés
           </button>
-          {isLeaf && (
-            <button
-              onClick={handleSaveToCurrent}
-              disabled={saving}
-              className="flex items-center gap-1 px-3 py-[4px] rounded-[6px] text-xs bg-[var(--indigo-600)] text-white hover:bg-[var(--indigo-700)] disabled:opacity-50 cursor-pointer transition-colors"
-            >
-              <Save size={11} />
-              {saving ? "Mentés…" : "Mentés jelenlegi verzióba"}
-            </button>
-          )}
+          <button
+            onClick={handleSaveToCurrent}
+            disabled={saving}
+            className="flex items-center gap-1 px-3 py-[4px] rounded-[6px] text-xs bg-[var(--indigo-600)] text-white hover:bg-[var(--indigo-700)] disabled:opacity-50 cursor-pointer transition-colors"
+          >
+            <Save size={11} />
+            {saving ? "Mentés…" : "Mentés jelenlegi verzióba"}
+          </button>
           <button
             onClick={() => setShowNewVersionDialog(true)}
             className="flex items-center gap-1 px-3 py-[4px] rounded-[6px] text-xs border border-[var(--indigo-600)] text-[var(--indigo-600)] hover:bg-[var(--indigo-50)] cursor-pointer transition-colors"

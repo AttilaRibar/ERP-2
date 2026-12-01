@@ -12,8 +12,22 @@ const PUBLIC_PATHS = ["/login", "/api/auth/", "/api/settle/auth"];
 /** Subcontractor portal paths — use settle_session JWT (not Supabase Auth) */
 const SETTLE_PATH_PREFIX = "/settle";
 
+/** Headers only the proxy may set; anything the client sends is dropped. */
+const INTERNAL_HEADER_PREFIXES = ["x-user-", "x-settle-"];
+
+function sanitizedRequestHeaders(request: NextRequest): Headers {
+  const headers = new Headers(request.headers);
+  for (const name of [...headers.keys()]) {
+    if (INTERNAL_HEADER_PREFIXES.some((prefix) => name.toLowerCase().startsWith(prefix))) {
+      headers.delete(name);
+    }
+  }
+  return headers;
+}
+
 export async function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl;
+  const cleanHeaders = sanitizedRequestHeaders(request);
 
   // Allow public paths through
   if (PUBLIC_PATHS.some((p) => pathname.startsWith(p))) {
@@ -24,9 +38,9 @@ export async function proxy(request: NextRequest) {
       if (data?.claims?.sub) {
         return applyAuthCookies(NextResponse.redirect(new URL("/", request.url)));
       }
-      return applyAuthCookies(NextResponse.next());
+      return applyAuthCookies(NextResponse.next({ request: { headers: cleanHeaders } }));
     }
-    return NextResponse.next();
+    return NextResponse.next({ request: { headers: cleanHeaders } });
   }
 
   // ── Subcontractor settle portal ──
@@ -36,7 +50,7 @@ export async function proxy(request: NextRequest) {
     const segments = pathname.split("/").filter(Boolean); // ["settle", token, ...]
     if (segments.length <= 2) {
       // /settle/[token] — login page, public
-      return NextResponse.next();
+      return NextResponse.next({ request: { headers: cleanHeaders } });
     }
 
     // Deeper paths require settle_session cookie
@@ -56,7 +70,7 @@ export async function proxy(request: NextRequest) {
     }
 
     // Forward settle context via headers (for server components)
-    const requestHeaders = new Headers(request.headers);
+    const requestHeaders = cleanHeaders;
     requestHeaders.set("x-settle-contract-id", String(payload.contractId));
     requestHeaders.set("x-settle-partner-id", String(payload.partnerId));
 
@@ -81,8 +95,9 @@ export async function proxy(request: NextRequest) {
 
   const user = userFromClaims(claims);
 
-  // Forward user context to Server Components and Server Actions via headers
-  const requestHeaders = new Headers(request.headers);
+  // Forward user context to Server Components via headers (informational only:
+  // permission checks read the verified token, see lib/auth/permissions.ts)
+  const requestHeaders = cleanHeaders;
   if (hasRefreshedCookies()) {
     // Pass the refreshed tokens downstream instead of the stale ones
     requestHeaders.set("cookie", request.cookies.toString());

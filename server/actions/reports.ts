@@ -1,11 +1,14 @@
 "use server";
 
+
+import { requirePermission } from "@/lib/auth/permissions";
 import { db } from "@/lib/db";
 import { projects, partners, quotes, budgets, budgetItems, versions } from "@/lib/db/schema";
 import { eq, count, sum, sql, desc } from "drizzle-orm";
 
 // ─── Project status distribution ───────────────────────────────────────────
 export async function getProjectStatusStats() {
+  await requirePermission("reports:read");
   const rows = await db
     .select({
       status: projects.status,
@@ -36,6 +39,7 @@ export async function getProjectStatusStats() {
 
 // ─── Quote status distribution ─────────────────────────────────────────────
 export async function getQuoteStatusStats() {
+  await requirePermission("reports:read");
   const rows = await db
     .select({
       status: quotes.status,
@@ -68,6 +72,7 @@ export async function getQuoteStatusStats() {
 
 // ─── Partner type distribution ─────────────────────────────────────────────
 export async function getPartnerTypeStats() {
+  await requirePermission("reports:read");
   const rows = await db
     .select({
       partnerType: partners.partnerType,
@@ -96,6 +101,7 @@ export async function getPartnerTypeStats() {
 
 // ─── Monthly quote volumes (last 12 months) ────────────────────────────────
 export async function getMonthlyQuoteVolume() {
+  await requirePermission("reports:read");
   const rows = await db.execute<{ month: string; count: string; total: string }>(
     sql`
       SELECT
@@ -118,6 +124,7 @@ export async function getMonthlyQuoteVolume() {
 
 // ─── Top 10 partners by number of projects ─────────────────────────────────
 export async function getTopPartnersByProjects() {
+  await requirePermission("reports:read");
   const rows = await db
     .select({
       partnerName: partners.name,
@@ -137,6 +144,7 @@ export async function getTopPartnersByProjects() {
 
 // ─── Top 10 partners by accepted quote value ────────────────────────────────
 export async function getTopPartnersByQuoteValue() {
+  await requirePermission("reports:read");
   const rows = await db
     .select({
       partnerName: partners.name,
@@ -160,20 +168,27 @@ export async function getTopPartnersByQuoteValue() {
 
 // ─── Budget material vs fee cost breakdown ────────────────────────────────
 export async function getBudgetCostBreakdown() {
+  await requirePermission("reports:read");
   const rows = await db.execute<{
     project_name: string;
     material_cost: string;
     fee_cost: string;
   }>(sql`
+    -- One representative version per budget: the latest contracted one,
+    -- otherwise the latest version. Summing every version would multiply totals.
+    WITH representative AS (
+      SELECT DISTINCT ON (v.budget_id) v.id, v.budget_id
+      FROM versions v
+      ORDER BY v.budget_id, (v.version_type = 'contracted') DESC, v.created_at DESC, v.id DESC
+    )
     SELECT
       p.name AS project_name,
       COALESCE(SUM(bi.material_unit_price * bi.quantity), 0)::text AS material_cost,
       COALESCE(SUM(bi.fee_unit_price * bi.quantity), 0)::text       AS fee_cost
     FROM projects p
     JOIN budgets b ON b.project_id = p.id
-    JOIN versions v ON v.budget_id = b.id
-    JOIN budget_items bi ON bi.version_id = v.id
-    WHERE bi.is_deleted = false
+    JOIN representative r ON r.budget_id = b.id
+    JOIN budget_items bi ON bi.version_id = r.id AND bi.alternative_of_item_code IS NULL
     GROUP BY p.id, p.name
     ORDER BY (SUM(bi.material_unit_price * bi.quantity) + SUM(bi.fee_unit_price * bi.quantity)) DESC
     LIMIT 8
@@ -188,6 +203,7 @@ export async function getBudgetCostBreakdown() {
 
 // ─── Summary KPI cards ─────────────────────────────────────────────────────
 export async function getSummaryKpis() {
+  await requirePermission("reports:read");
   const [
     [{ totalPartners }],
     [{ totalProjects }],
