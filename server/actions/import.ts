@@ -16,7 +16,6 @@ import {
 import { getPartnersForVersionSelect, getVersionInfo, type VersionInfo } from "./versions";
 
 export { getPartnersForVersionSelect };
-export type { MatchSummary };
 
 export interface ImportVersionInput {
   budgetId: number;

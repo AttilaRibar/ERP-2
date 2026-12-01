@@ -27,7 +27,8 @@ import {
 } from "lucide-react";
 import { parseExcelBuffer, type ExcelParseResult, type ParseIssue, type ParsedBudgetItem } from "@/lib/import/excel-parser";
 import { mapParsedDataToBudget, type MappedBudgetData } from "@/lib/import/budget-mapper";
-import { importVersionWithItems, type MatchSummary } from "@/server/actions/import";
+import { importVersionWithItems } from "@/server/actions/import";
+import type { MatchSummary } from "@/lib/budget/item-matcher";
 import {
   uploadImportedVersionFiles,
   getVersionFiles,

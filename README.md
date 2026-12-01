@@ -21,9 +21,15 @@ SUPABASE_SECRET_KEY=sb_secret_...
 
 NEXT_PUBLIC_APP_URL=http://localhost:3000
 
-# Subcontractor settle portal session signing key
+# Subcontractor settle portal session signing key — REQUIRED in production
 SETTLE_JWT_SECRET=<random 32+ char string>
 ```
+
+`SETTLE_JWT_SECRET` must be at least 32 characters in production. Without it
+the subcontractor portal refuses every sign-in and session (fail closed) —
+there is deliberately no built-in fallback, because a published default key
+would let anyone forge a session for any contract. Generate one with
+`openssl rand -base64 48`.
 
 The legacy key names `NEXT_PUBLIC_SUPABASE_ANON_KEY` and
 `SUPABASE_SERVICE_ROLE_KEY` are still accepted. Never expose the secret
@@ -105,6 +111,24 @@ DATABASE_URL=... node scripts/migrate-019.mjs
 
 The script is idempotent (it skips when `budget_items.is_deleted` no longer
 exists) and prints item counts and totals per version.
+
+### Data API lock-down (migration 020)
+
+The app reads and writes the database only on the server, through Drizzle and
+`DATABASE_URL`; the browser uses the Supabase client for sign-in only. Migration
+020 therefore enables RLS on every `public` table (no policies), switches the
+views to `security_invoker`, and revokes all `anon` / `authenticated`
+privileges, so the publishable key cannot read or change ERP data through the
+Supabase Data API. The `postgres` role used by `DATABASE_URL` owns the tables
+and bypasses RLS, so the app is unaffected.
+
+```bash
+DATABASE_URL=... node scripts/migrate-020.mjs
+```
+
+The script is idempotent and fails if any table or view is still reachable by
+the Data API roles. Any future table in `public` must also get
+`ENABLE ROW LEVEL SECURITY`.
 
 ## AI Provider
 

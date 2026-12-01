@@ -44,6 +44,9 @@ const STATUS_LABELS: Record<"added" | "removed" | "changed" | "unchanged", { lab
   unchanged: { label: "Változatlan", cls: "text-[var(--slate-500)]", rowBg: "" },
 };
 
+const MOVE_SOURCE_LABEL = { label: "Áthelyezve innen", cls: "text-purple-500", rowBg: "bg-purple-50/40" };
+const MOVE_TARGET_LABEL = { label: "Áthelyezve ide",   cls: "text-purple-700", rowBg: "bg-purple-50" };
+
 type ViewMode = "items" | "sections";
 
 const CHANGE_LABELS: Record<ChangeField, string> = {
@@ -107,6 +110,7 @@ function buildDisplayItems(items: ComparisonItem[], showUnchanged: boolean, only
         status: "added",
         item: item.itemB,
         isMoveTarget: true,
+        itemBefore: item.itemA,
         materialDelta: item.materialDelta,
         feeDelta: item.feeDelta,
         changedFields,
@@ -302,9 +306,15 @@ function ChangeTooltip({ itemBefore, itemAfter, position }: ChangeTooltipProps) 
 
 function ItemRow({ d, showQtyChange, ignorePrice }: { d: DisplayItem; showQtyChange: boolean; ignorePrice: boolean }) {
   const [tooltipPos, setTooltipPos] = useState<{ x: number; y: number } | null>(null);
-  const hasDetail = d.status === "changed" && !!d.itemBefore;
+  const hasDetail = (d.status === "changed" || !!d.isMoveTarget) && !!d.itemBefore;
 
-  const st = STATUS_LABELS[d.status];
+  // A section move is shown as two rows (old and new section). Label them as a
+  // move, not as a deletion plus a new item.
+  const st = d.isMoveSource
+    ? MOVE_SOURCE_LABEL
+    : d.isMoveTarget
+      ? MOVE_TARGET_LABEL
+      : STATUS_LABELS[d.status];
   const itm = d.item;
   const matTotal = itm.quantity * itm.materialUnitPrice;
   const feeTotal = itm.quantity * itm.feeUnitPrice;
@@ -330,7 +340,7 @@ function ItemRow({ d, showQtyChange, ignorePrice }: { d: DisplayItem; showQtyCha
             </span>
           )}
         </div>
-        {d.status === "changed" && d.changedFields.length > 0 && (
+        {(d.status === "changed" || d.isMoveTarget) && d.changedFields.length > 0 && (
           <div className="text-[10px] text-amber-600 whitespace-nowrap">
             {d.changedFields.map((f) => CHANGE_LABELS[f]).join(" · ")}
           </div>
