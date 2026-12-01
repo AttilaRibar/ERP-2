@@ -1,5 +1,7 @@
 "use server";
 
+
+import { requirePermission } from "@/lib/auth/permissions";
 import { db } from "@/lib/db";
 import { budgetItems, budgetSections, versions, budgets, projects, partners } from "@/lib/db/schema";
 import { eq, ilike, or, and, inArray } from "drizzle-orm";
@@ -109,6 +111,7 @@ export async function searchBudgetItems(
   budgetId?: number | null,
   versionId?: number | null,
 ): Promise<ItemSearchRow[]> {
+  await requirePermission("budget-items:read");
   const q = query.trim();
   if (q.length < 2) return [];
 

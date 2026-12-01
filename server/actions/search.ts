@@ -1,5 +1,7 @@
 "use server";
 
+
+import { requirePermission } from "@/lib/auth/permissions";
 import { db } from "@/lib/db";
 import { projects, partners, quotes, budgets } from "@/lib/db/schema";
 import { ilike, or } from "drizzle-orm";
@@ -18,6 +20,7 @@ export interface SearchResult {
  * Returns max 5 results per category, 20 total.
  */
 export async function globalSearch(query: string): Promise<SearchResult[]> {
+  await requirePermission("projects:read");
   const q = query.trim();
   if (q.length < 2) return [];
 

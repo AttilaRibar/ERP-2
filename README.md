@@ -69,7 +69,15 @@ UPDATE auth.users
  WHERE email = 'user@example.com';
 ```
 
-The user has to sign in again for a role change to take effect. In development,
+The user has to sign in again for a role change to take effect.
+
+Every Server Action starts with `requirePermission("<module>:<read|write>")`
+(or a helper that calls it). The check reads the roles from the verified
+Supabase access token in the session cookie (`getClaims()`), never from
+request headers; `proxy.ts` also strips any client-sent `x-user-*` /
+`x-settle-*` header. A user without roles gets `FORBIDDEN` in production, so
+assign roles before giving someone access. New Server Actions must call
+`requirePermission` as their first statement. In development,
 a signed-in user with no roles is treated as `erp-admin`.
 
 ### Storage

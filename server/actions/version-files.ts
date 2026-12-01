@@ -1,5 +1,7 @@
 "use server";
 
+
+import { requirePermission } from "@/lib/auth/permissions";
 import { db } from "@/lib/db";
 import { versions, versionFiles } from "@/lib/db/schema";
 import {
@@ -34,6 +36,7 @@ export async function uploadVersionFile(
   versionId: number,
   formData: FormData
 ): Promise<{ success: boolean; error?: string }> {
+  await requirePermission("versions:write");
   const file = formData.get("file") as File | null;
   if (!file || file.size === 0) {
     return { success: false, error: "Nincs kiválasztott fájl" };
@@ -99,6 +102,7 @@ export async function uploadVersionFile(
 export async function getVersionFileDownloadUrl(
   versionId: number
 ): Promise<{ success: boolean; url?: string; fileName?: string; error?: string }> {
+  await requirePermission("versions:read");
   const [version] = await db
     .select({
       originalFileName: versions.originalFileName,
@@ -127,6 +131,7 @@ export async function getVersionFileDownloadUrl(
 export async function deleteVersionFile(
   versionId: number
 ): Promise<{ success: boolean; error?: string }> {
+  await requirePermission("versions:write");
   const [version] = await db
     .select({ originalFilePath: versions.originalFilePath })
     .from(versions)
@@ -168,6 +173,7 @@ export async function uploadImportedVersionFiles(
   versionId: number,
   formData: FormData
 ): Promise<{ success: boolean; saved: number; error?: string }> {
+  await requirePermission("versions:write");
   const files = formData.getAll("files").filter((f): f is File => f instanceof File && f.size > 0);
   if (files.length === 0) {
     return { success: false, saved: 0, error: "Nincs menthető fájl" };
@@ -227,6 +233,7 @@ export async function uploadImportedVersionFiles(
 
 /** List the files stored against a version (most relevant: import sources). */
 export async function getVersionFiles(versionId: number): Promise<VersionFileInfo[]> {
+  await requirePermission("versions:read");
   const rows = await db
     .select({
       id: versionFiles.id,
@@ -248,6 +255,7 @@ export async function getVersionFiles(versionId: number): Promise<VersionFileInf
 export async function getVersionFileDownloadUrlById(
   fileId: number
 ): Promise<{ success: boolean; url?: string; fileName?: string; contentType?: string | null; error?: string }> {
+  await requirePermission("versions:read");
   const [file] = await db
     .select({
       fileName: versionFiles.fileName,
@@ -274,6 +282,7 @@ export async function getVersionFileDownloadUrlById(
 export async function deleteVersionFileById(
   fileId: number
 ): Promise<{ success: boolean; error?: string }> {
+  await requirePermission("versions:write");
   const [file] = await db
     .select({ filePath: versionFiles.filePath })
     .from(versionFiles)

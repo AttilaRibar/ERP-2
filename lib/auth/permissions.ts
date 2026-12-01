@@ -1,4 +1,5 @@
-import { headers } from "next/headers";
+import { cache } from "react";
+import { getCurrentUser } from "@/lib/auth/session";
 import { type ErpRole, isErpRole } from "@/lib/auth/roles";
 
 export type { ErpRole } from "@/lib/auth/roles";
@@ -70,30 +71,29 @@ export function hasPermission(roles: ErpRole[], permission: string): boolean {
   });
 }
 
-/** Reads the roles injected by the proxy from request headers. */
-export async function getRolesFromHeaders(): Promise<ErpRole[]> {
-  const headerStore = await headers();
-  const raw = headerStore.get("x-user-roles");
-  if (!raw) return [];
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    const roles = Array.isArray(parsed) ? parsed.filter(isErpRole) : [];
-    // In development, grant admin if the Supabase user has no roles assigned
-    if (roles.length === 0 && process.env.NODE_ENV === "development") {
-      return ["erp-admin"];
-    }
-    return roles;
-  } catch {
-    return [];
+/**
+ * Roles of the signed-in user, read from the verified Supabase access token
+ * (session cookie, `getClaims()`), never from request headers: a header can be
+ * sent by the client itself on any route the proxy does not overwrite. Cached
+ * per request.
+ */
+export const getCurrentRoles = cache(async (): Promise<ErpRole[]> => {
+  const session = await getCurrentUser();
+  if (!session) return [];
+  const roles = session.user.roles.filter(isErpRole);
+  // In development, grant admin if the Supabase user has no roles assigned
+  if (roles.length === 0 && process.env.NODE_ENV === "development") {
+    return ["erp-admin"];
   }
-}
+  return roles;
+});
 
 /**
- * Throws "FORBIDDEN" if the current user (from proxy headers) lacks the
+ * Throws "FORBIDDEN" if the signed-in user lacks the
  * required permission. Call at the top of every Server Action.
  */
 export async function requirePermission(permission: string): Promise<void> {
-  const roles = await getRolesFromHeaders();
+  const roles = await getCurrentRoles();
   if (!hasPermission(roles, permission)) {
     throw new Error("FORBIDDEN");
   }

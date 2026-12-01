@@ -1,5 +1,7 @@
 "use server";
 
+
+import { requirePermission } from "@/lib/auth/permissions";
 import { db } from "@/lib/db";
 import { savedComparisons } from "@/lib/db/schema";
 import { eq, desc } from "drizzle-orm";
@@ -49,6 +51,7 @@ function rowToComparison(row: typeof savedComparisons.$inferSelect): SavedCompar
 }
 
 export async function getSavedComparisons(budgetId: number): Promise<SavedComparison[]> {
+  await requirePermission("comparisons:read");
   const rows = await db
     .select()
     .from(savedComparisons)
@@ -66,6 +69,7 @@ export async function createSavedComparison(
   compareType: CompareType,
   state: CompareState
 ): Promise<{ success: boolean; data?: SavedComparison; error?: string }> {
+  await requirePermission("comparisons:write");
   if (!name.trim()) return { success: false, error: "A név megadása kötelező" };
   if (versionIds.length < 2) return { success: false, error: "Legalább 2 verzió szükséges" };
 
@@ -85,6 +89,7 @@ export async function createSavedComparison(
 }
 
 export async function deleteSavedComparison(id: number): Promise<{ success: boolean }> {
+  await requirePermission("comparisons:write");
   await db.delete(savedComparisons).where(eq(savedComparisons.id, id));
   return { success: true };
 }
@@ -93,6 +98,7 @@ export async function renameSavedComparison(
   id: number,
   name: string
 ): Promise<{ success: boolean; error?: string }> {
+  await requirePermission("comparisons:write");
   if (!name.trim()) return { success: false, error: "A név megadása kötelező" };
   await db
     .update(savedComparisons)

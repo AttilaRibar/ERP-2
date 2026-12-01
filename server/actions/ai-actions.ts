@@ -387,6 +387,11 @@ export async function executeProposedAction(
   }
 
   try {
+    // partner / project / quote / budget -> partners:write, projects:write, ...
+    // (agent_proposal checks "agent-proposals:execute" in its own handler)
+    if (parsed.data.entityType !== "agent_proposal") {
+      await requirePermission(`${parsed.data.entityType}s:write`);
+    }
     const result = await handler(parsed.data.actionType, parsed.data.entityId, parsed.data.payload);
     if (result.success) {
       revalidatePath("/");
@@ -416,6 +421,7 @@ export interface ResolvedEntity {
 export async function resolveEntityNames(
   items: Array<{ entityType: string; entityId: number }>,
 ): Promise<ResolvedEntity[]> {
+  await requirePermission("projects:read");
   const results: ResolvedEntity[] = [];
 
   for (const item of items) {

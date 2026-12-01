@@ -167,6 +167,7 @@ async function selectVersionInfos(where: SQL): Promise<VersionInfo[]> {
 }
 
 export async function getVersionInfo(versionId: number): Promise<VersionInfo | undefined> {
+  await requirePermission("versions:read");
   const [info] = await selectVersionInfos(eq(versions.id, versionId));
   return info;
 }
@@ -174,18 +175,22 @@ export async function getVersionInfo(versionId: number): Promise<VersionInfo | u
 // ---- Queries ----
 
 export async function getVersionsByBudgetId(budgetId: number): Promise<VersionInfo[]> {
+  await requirePermission("versions:read");
   return selectVersionInfos(eq(versions.budgetId, budgetId));
 }
 
 export async function getVersionSections(versionId: number): Promise<ReconstructedSection[]> {
+  await requirePermission("versions:read");
   return loadVersionSections(versionId);
 }
 
 export async function getVersionItems(versionId: number): Promise<ReconstructedItem[]> {
+  await requirePermission("versions:read");
   return loadVersionItems(versionId);
 }
 
 export async function getPartnersForVersionSelect() {
+  await requirePermission("partners:read");
   return db
     .select({ id: partners.id, name: partners.name })
     .from(partners)
@@ -583,6 +588,7 @@ export async function compareVersions(
   versionAId: number,
   versionBId: number
 ): Promise<ComparisonResult> {
+  await requirePermission("versions:read");
   const [meta, content] = await Promise.all([
     loadVersionMeta([versionAId, versionBId]),
     loadContentForVersions([versionAId, versionBId]),
@@ -600,6 +606,7 @@ export async function compareVersions(
 export async function compareMultipleVersions(
   versionIds: number[]
 ): Promise<MultiComparisonResult> {
+  await requirePermission("versions:read");
   if (versionIds.length < 2) throw new Error("Legalább 2 verzió szükséges");
 
   const [meta, content] = await Promise.all([
