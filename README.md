@@ -80,6 +80,32 @@ SQL files live in `db/migrations/`, with a matching runner in `scripts/`:
 DATABASE_URL=... node scripts/migrate-018.mjs
 ```
 
+### Budget versions (költségvetés-verziók)
+
+Every version stores its **complete** item and section list (full snapshot).
+`versions.parent_id` only records which version a new one was derived from;
+reading a version is a plain `WHERE version_id = ?`. The same physical item
+keeps the same `item_code` across versions — the import recognises rows of the
+parent version (tételszám, megnevezés, fejezet) in `lib/budget/item-matcher.ts`,
+and the comparison engine (`lib/budget/compare.ts`) pairs items by that code.
+
+Typical flow: szerződött (`contracted`) → árazatlan kiírás (`unpriced`, child of
+the contracted one) → alvállalkozói ajánlatok (`offer`, imported with the
+unpriced version as parent). Offer vs. unpriced shows quantity / text changes,
+new and missing items and the items left without a price; offer vs. contracted
+shows unit-price and total differences.
+
+Migration 019 converts the earlier delta storage (changed rows + `is_deleted`
+tombstones) into full snapshots. Run it together with deploying this version —
+the previous code still reads `is_deleted`:
+
+```bash
+DATABASE_URL=... node scripts/migrate-019.mjs
+```
+
+The script is idempotent (it skips when `budget_items.is_deleted` no longer
+exists) and prints item counts and totals per version.
+
 ## AI Provider
 
 The ERP assistant uses LangChain with OpenRouter's OpenAI-compatible API.

@@ -165,6 +165,7 @@ export const versions = pgTable(
     budgetId: bigint("budget_id", { mode: "number" })
       .notNull()
       .references(() => budgets.id, { onDelete: "cascade" }),
+    /** Lineage only: the version this one was derived from. Content is never inherited. */
     parentId: bigint("parent_id", { mode: "number" }),
     versionName: text("version_name").notNull(),
     versionType: text("version_type").notNull().default("offer"),
@@ -233,7 +234,7 @@ export const versionFilesRelations = relations(versionFiles, ({ one }) => ({
 }));
 
 // ============================================================
-// 6. BUDGET ITEMS (Költségvetési tételek)
+// 6. BUDGET ITEMS (Költségvetési tételek – verziónként teljes lista)
 // ============================================================
 export const budgetItems = pgTable(
   "budget_items",
@@ -257,12 +258,11 @@ export const budgetItems = pgTable(
     notes: text("notes").notNull().default(""),
     sectionCode: uuid("section_code"),
     alternativeOfItemCode: uuid("alternative_of_item_code"),
-    isDeleted: boolean("is_deleted").notNull().default(false),
   },
   (t) => [
-    index("idx_budget_items_version_id").on(t.versionId),
+    // Every version stores its complete item list; item_code is unique within a version.
+    uniqueIndex("uq_budget_items_version_item").on(t.versionId, t.itemCode),
     index("idx_budget_items_item_code").on(t.itemCode),
-    index("idx_budget_items_version_item").on(t.versionId, t.itemCode),
     index("idx_budget_items_section_code").on(t.sectionCode),
     index("idx_budget_items_alt_of").on(t.alternativeOfItemCode),
   ]
@@ -289,10 +289,10 @@ export const budgetSections = pgTable(
     parentSectionCode: uuid("parent_section_code"),
     name: text("name").notNull(),
     sequenceNo: integer("sequence_no").notNull().default(0),
-    isDeleted: boolean("is_deleted").notNull().default(false),
   },
   (t) => [
-    index("idx_budget_sections_version_id").on(t.versionId),
+    // Every version stores its complete section list; section_code is unique within a version.
+    uniqueIndex("uq_budget_sections_version_section").on(t.versionId, t.sectionCode),
     index("idx_budget_sections_section_code").on(t.sectionCode),
   ]
 );

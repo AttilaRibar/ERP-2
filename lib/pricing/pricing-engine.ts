@@ -615,33 +615,11 @@ async function loadSourceContext(selection: PricingSelection): Promise<PricingSo
 }
 
 async function loadSourceItems(versionId: number): Promise<PricingSourceItem[]> {
+  // Every version stores its full item list — read it directly.
   const result = await db.execute(sql`
-    WITH RECURSIVE ancestors AS (
-      SELECT id, parent_id, 0 AS depth
-      FROM versions
-      WHERE id = ${versionId}
-      UNION ALL
-      SELECT v.id, v.parent_id, a.depth + 1
-      FROM versions v
-      JOIN ancestors a ON v.id = a.parent_id
-    ),
-    ranked_items AS (
-      SELECT
-        bi.item_code,
-        bi.item_number,
-        bi.name,
-        bi.quantity,
-        bi.unit,
-        bi.material_unit_price,
-        bi.fee_unit_price,
-        bi.is_deleted,
-        ROW_NUMBER() OVER (PARTITION BY bi.item_code ORDER BY a.depth ASC) AS rn
-      FROM budget_items bi
-      JOIN ancestors a ON bi.version_id = a.id
-    )
     SELECT item_code, item_number, name, quantity, unit, material_unit_price, fee_unit_price
-    FROM ranked_items
-    WHERE rn = 1 AND NOT is_deleted
+    FROM budget_items
+    WHERE version_id = ${versionId}
     ORDER BY item_number, name
   `);
 

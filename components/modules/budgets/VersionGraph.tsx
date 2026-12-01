@@ -290,7 +290,11 @@ export function VersionGraph({
   }, [notesValue, load]);
 
   const handleDelete = async (id: number) => {
-    if (!confirm("Biztosan törölni szeretné ezt a verziót?")) return;
+    const hasChildren = versionsList.some((x) => x.parentId === id);
+    const message = hasChildren
+      ? "Biztosan törölni szeretné ezt a verziót? A belőle készült verziók megmaradnak, és a törölt verzió szülőjéhez kerülnek."
+      : "Biztosan törölni szeretné ezt a verziót?";
+    if (!confirm(message)) return;
     const result = await deleteVersionAction(id);
     if (result.success) {
       setCompareSet((prev) => prev.filter((x) => x !== id));
@@ -517,7 +521,6 @@ export function VersionGraph({
             {layout.map((node) => {
               const v = node.version;
               const isComparing = compareSet.includes(v.id);
-              const isLeaf = !v.hasChildren;
               const isRenaming = renamingId === v.id;
               const typeConfig = VERSION_TYPE_CONFIG[v.versionType] ?? VERSION_TYPE_CONFIG.offer;
               const TypeIcon = typeConfig.icon;
@@ -707,25 +710,28 @@ export function VersionGraph({
                                   </button>
                                 </>
                               )}
-                              {isLeaf && (
-                                <>
-                                  <div className="my-1 border-t border-[var(--slate-100)]" />
-                                  <button
-                                    onClick={() => {
-                                      setOpenMenuId(null);
-                                      handleDelete(v.id);
-                                    }}
-                                    className="w-full flex items-center gap-2 px-3 py-1.5 text-[11px] text-red-600 hover:bg-red-50 cursor-pointer transition-colors"
-                                  >
-                                    <Trash2 size={12} />
-                                    Törlés
-                                  </button>
-                                </>
-                              )}
+                              <div className="my-1 border-t border-[var(--slate-100)]" />
+                              <button
+                                onClick={() => {
+                                  setOpenMenuId(null);
+                                  handleDelete(v.id);
+                                }}
+                                className="w-full flex items-center gap-2 px-3 py-1.5 text-[11px] text-red-600 hover:bg-red-50 cursor-pointer transition-colors"
+                              >
+                                <Trash2 size={12} />
+                                Törlés
+                              </button>
                             </div>
                           )}
                         </div>
                       )}
+                    </div>
+                    {/* Item count + total */}
+                    <div className="mt-1 text-[10px] text-[var(--slate-500)] truncate" title="Tételszám és végösszeg (alternatívák nélkül)">
+                      {v.itemCount} tétel
+                      {v.versionType === "unpriced"
+                        ? " · árazatlan"
+                        : ` · ${new Intl.NumberFormat("hu-HU", { maximumFractionDigits: 0 }).format(v.grandTotal)} Ft`}
                     </div>
                     {/* Footer row: type badge + partner + file indicator */}
                     <div className="flex items-center gap-1 mt-auto flex-wrap">

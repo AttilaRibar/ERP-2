@@ -165,15 +165,21 @@ export async function getBudgetCostBreakdown() {
     material_cost: string;
     fee_cost: string;
   }>(sql`
+    -- One representative version per budget: the latest contracted one,
+    -- otherwise the latest version. Summing every version would multiply totals.
+    WITH representative AS (
+      SELECT DISTINCT ON (v.budget_id) v.id, v.budget_id
+      FROM versions v
+      ORDER BY v.budget_id, (v.version_type = 'contracted') DESC, v.created_at DESC, v.id DESC
+    )
     SELECT
       p.name AS project_name,
       COALESCE(SUM(bi.material_unit_price * bi.quantity), 0)::text AS material_cost,
       COALESCE(SUM(bi.fee_unit_price * bi.quantity), 0)::text       AS fee_cost
     FROM projects p
     JOIN budgets b ON b.project_id = p.id
-    JOIN versions v ON v.budget_id = b.id
-    JOIN budget_items bi ON bi.version_id = v.id
-    WHERE bi.is_deleted = false
+    JOIN representative r ON r.budget_id = b.id
+    JOIN budget_items bi ON bi.version_id = r.id AND bi.alternative_of_item_code IS NULL
     GROUP BY p.id, p.name
     ORDER BY (SUM(bi.material_unit_price * bi.quantity) + SUM(bi.fee_unit_price * bi.quantity)) DESC
     LIMIT 8

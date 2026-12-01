@@ -425,25 +425,11 @@ async function reconstructVersionItems(
   versionId: number
 ): Promise<ReconstructedItemRaw[]> {
   const result = await db.execute(sql`
-    WITH RECURSIVE ancestors AS (
-      SELECT id, parent_id, 0 AS depth
-      FROM versions WHERE id = ${versionId}
-      UNION ALL
-      SELECT v.id, v.parent_id, a.depth + 1
-      FROM versions v JOIN ancestors a ON v.id = a.parent_id
-    ),
-    ranked_items AS (
-      SELECT
-        bi.item_code, bi.sequence_no, bi.item_number, bi.name,
-        bi.quantity, bi.unit, bi.material_unit_price, bi.fee_unit_price,
-        bi.section_code, bi.alternative_of_item_code, bi.is_deleted,
-        ROW_NUMBER() OVER (PARTITION BY bi.item_code ORDER BY a.depth ASC) AS rn
-      FROM budget_items bi JOIN ancestors a ON bi.version_id = a.id
-    )
     SELECT item_code, sequence_no, item_number, name, quantity, unit,
            material_unit_price, fee_unit_price, section_code, alternative_of_item_code
-    FROM ranked_items WHERE rn = 1 AND NOT is_deleted
-    ORDER BY sequence_no
+    FROM budget_items
+    WHERE version_id = ${versionId}
+    ORDER BY sequence_no, id
   `);
 
   const rows = result as unknown as Record<string, unknown>[];
@@ -472,23 +458,10 @@ async function reconstructVersionSections(
   versionId: number
 ): Promise<ReconstructedSectionRaw[]> {
   const result = await db.execute(sql`
-    WITH RECURSIVE ancestors AS (
-      SELECT id, parent_id, 0 AS depth
-      FROM versions WHERE id = ${versionId}
-      UNION ALL
-      SELECT v.id, v.parent_id, a.depth + 1
-      FROM versions v JOIN ancestors a ON v.id = a.parent_id
-    ),
-    ranked_sections AS (
-      SELECT
-        bs.section_code, bs.parent_section_code, bs.name, bs.sequence_no,
-        bs.is_deleted,
-        ROW_NUMBER() OVER (PARTITION BY bs.section_code ORDER BY a.depth ASC) AS rn
-      FROM budget_sections bs JOIN ancestors a ON bs.version_id = a.id
-    )
     SELECT section_code, parent_section_code, name, sequence_no
-    FROM ranked_sections WHERE rn = 1 AND NOT is_deleted
-    ORDER BY sequence_no
+    FROM budget_sections
+    WHERE version_id = ${versionId}
+    ORDER BY sequence_no, id
   `);
 
   const rows = result as unknown as Record<string, unknown>[];

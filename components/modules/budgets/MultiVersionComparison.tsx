@@ -90,8 +90,10 @@ function OverviewView({
   orderedVersions: VersionEntry[];
   referenceVersionIdx: number | null;
 }) {
-  void result;
   const visible = orderedVersions.filter((x) => !hiddenVersionIdxs.has(x.originalIdx));
+  // Items present in at least one compared version but missing from this one
+  const missingCountByIdx = (idx: number) =>
+    result.items.filter((item) => !item.isAlternative && item.perVersion[idx] === null).length;
   const versions = visible.map((x) => x.version);
   const cheapestCombinedPos = findCheapestIdx(versions.map((v) => v.totalCombined), skipZero);
   const cheapestMaterialPos = findCheapestIdx(versions.map((v) => v.totalMaterial), skipZero);
@@ -163,6 +165,20 @@ function OverviewView({
                   </div>
                 </div>
                 <div className="text-[10px] text-[var(--slate-400)]">{v.itemCount} tétel</div>
+                {(() => {
+                  const missing = missingCountByIdx(originalIdx);
+                  if (v.unpricedCount === 0 && missing === 0) return null;
+                  return (
+                    <div
+                      className="text-[10px] font-medium text-orange-700 bg-orange-50 border border-orange-200 rounded px-1.5 py-0.5"
+                      title="Az összeg hiányos lehet: ezeket a tételeket az ajánlat nem árazta, vagy nem tartalmazza"
+                    >
+                      {v.unpricedCount > 0 && <>{v.unpricedCount} nem árazott</>}
+                      {v.unpricedCount > 0 && missing > 0 && " · "}
+                      {missing > 0 && <>{missing} hiányzó tétel</>}
+                    </div>
+                  );
+                })()}
               </div>
             </div>
           );

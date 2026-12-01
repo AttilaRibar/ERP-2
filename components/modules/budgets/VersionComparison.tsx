@@ -2,11 +2,12 @@
 
 import { useState, useEffect, useMemo } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, ArrowLeftRight, Plus, Minus, RefreshCw, MoveRight, Layers, ChevronDown, ChevronRight, Eye, EyeOff, MessageSquare, Save, X } from "lucide-react";
+import { ArrowLeft, ArrowLeftRight, Plus, Minus, RefreshCw, MoveRight, Layers, ChevronDown, ChevronRight, MessageSquare, Save, X, CircleDollarSign } from "lucide-react";
 import {
   compareVersions,
   type ComparisonResult,
   type ComparisonItem,
+  type ChangeField,
   type SectionTotals,
   type ReconstructedItem,
   type ReconstructedSection,
@@ -45,6 +46,15 @@ const STATUS_LABELS: Record<"added" | "removed" | "changed" | "unchanged", { lab
 
 type ViewMode = "items" | "sections";
 
+const CHANGE_LABELS: Record<ChangeField, string> = {
+  quantity: "menny.",
+  unitPrice: "ár",
+  name: "szöveg",
+  unit: "egység",
+  itemNumber: "tételszám",
+  section: "fejezet",
+};
+
 // ---- Display item for the grouped items view ----
 
 interface DisplayItem {
@@ -57,6 +67,10 @@ interface DisplayItem {
   feeDelta?: number;
   isMoveSource?: boolean;
   isMoveTarget?: boolean;
+  /** Changed fields other than the section move (shown next to the status). */
+  changedFields: ChangeField[];
+  /** The shown item belongs to a priced version but has no unit price. */
+  unpriced: boolean;
 }
 
 interface SectionGroup {
@@ -67,10 +81,13 @@ interface SectionGroup {
   children: SectionGroup[];
 }
 
-function buildDisplayItems(items: ComparisonItem[], showUnchanged: boolean): DisplayItem[] {
+function buildDisplayItems(items: ComparisonItem[], showUnchanged: boolean, onlyUnpriced: boolean): DisplayItem[] {
   const display: DisplayItem[] = [];
   for (const item of items) {
-    if (item.status === "unchanged" && !showUnchanged) continue;
+    const unpriced = item.itemB ? item.unpricedB : item.unpricedA;
+    if (onlyUnpriced && !unpriced) continue;
+    if (item.status === "unchanged" && !showUnchanged && !onlyUnpriced) continue;
+    const changedFields = item.changedFields.filter((f) => f !== "section");
 
     if (item.status === "changed" && item.sectionChanged && item.itemA && item.itemB) {
       // Item moved between sections: show as removed in the original section,
@@ -81,6 +98,8 @@ function buildDisplayItems(items: ComparisonItem[], showUnchanged: boolean): Dis
         status: "removed",
         item: item.itemA,
         isMoveSource: true,
+        changedFields,
+        unpriced: item.unpricedA,
       });
       display.push({
         key: `${item.itemCode}-tgt`,
@@ -90,6 +109,8 @@ function buildDisplayItems(items: ComparisonItem[], showUnchanged: boolean): Dis
         isMoveTarget: true,
         materialDelta: item.materialDelta,
         feeDelta: item.feeDelta,
+        changedFields,
+        unpriced: item.unpricedB,
       });
     } else {
       const displayItem = item.itemB ?? item.itemA;
@@ -102,6 +123,8 @@ function buildDisplayItems(items: ComparisonItem[], showUnchanged: boolean): Dis
         itemBefore: item.status === "changed" ? item.itemA : undefined,
         materialDelta: item.materialDelta,
         feeDelta: item.feeDelta,
+        changedFields,
+        unpriced,
       });
     }
   }
@@ -307,6 +330,19 @@ function ItemRow({ d, showQtyChange, ignorePrice }: { d: DisplayItem; showQtyCha
             </span>
           )}
         </div>
+        {d.status === "changed" && d.changedFields.length > 0 && (
+          <div className="text-[10px] text-amber-600 whitespace-nowrap">
+            {d.changedFields.map((f) => CHANGE_LABELS[f]).join(" · ")}
+          </div>
+        )}
+        {d.unpriced && (
+          <span
+            className="inline-block mt-0.5 px-1 py-[1px] rounded bg-orange-100 text-orange-700 text-[9px] font-semibold uppercase tracking-wide whitespace-nowrap"
+            title="A tétel árazott verzióban szerepel, de nincs egységára"
+          >
+            nem árazott
+          </span>
+        )}
       </td>
       <td className="px-3 py-2 border-b border-[var(--slate-100)] font-mono text-[11px]">{itm.itemNumber || "—"}</td>
       <td className="px-3 py-2 border-b border-[var(--slate-100)]">{itm.name}</td>
@@ -422,6 +458,7 @@ export function VersionComparison({
   const [showUnchanged, setShowUnchanged] = useState(initialState?.showUnchanged ?? false);
   const [viewMode, setViewMode] = useState<ViewMode>(initialState?.viewMode ?? "items");
   const [showQtyChange, setShowQtyChange] = useState(initialState?.showQtyChange ?? false);
+  const [onlyUnpriced, setOnlyUnpriced] = useState(false);
   const [saveName, setSaveName] = useState("");
   const [showSaveDialog, setShowSaveDialog] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -432,8 +469,9 @@ export function VersionComparison({
   const effectiveNameA = swapped ? nameB : nameA;
   const effectiveNameB = swapped ? nameA : nameB;
 
-  const effectiveNotesA = result ? (swapped ? result.notesB : result.notesA) : null;
-  const effectiveNotesB = result ? (swapped ? result.notesA : result.notesB) : null;
+  // `result` is already computed in the effective (possibly swapped) direction.
+  const effectiveNotesA = result?.notesA ?? null;
+  const effectiveNotesB = result?.notesB ?? null;
 
   useEffect(() => {
     setLoading(true);
@@ -445,8 +483,8 @@ export function VersionComparison({
 
   // Build display items (moved items become two entries)
   const displayItems = useMemo(
-    () => (result ? buildDisplayItems(result.items, showUnchanged) : []),
-    [result, showUnchanged]
+    () => (result ? buildDisplayItems(result.items, showUnchanged, onlyUnpriced) : []),
+    [result, showUnchanged, onlyUnpriced]
   );
 
   // Section tree built from merged sections + display items
@@ -473,6 +511,11 @@ export function VersionComparison({
   const changedCount   = result.items.filter((i) => i.status === "changed").length;
   const unchangedCount = result.items.filter((i) => i.status === "unchanged").length;
   const movedCount     = result.items.filter((i) => i.sectionChanged).length;
+  const unpricedCount  = result.items.filter((i) => (i.itemB ? i.unpricedB : i.unpricedA)).length;
+  const qtyChangedCount = result.items.filter((i) => i.changedFields.includes("quantity")).length;
+  const priceChangedCount = result.items.filter((i) => i.changedFields.includes("unitPrice")).length;
+  const pricedA = result.versionTypeA !== "unpriced";
+  const pricedB = result.versionTypeB !== "unpriced";
 
   const hasSections = result.sections.length > 0;
 
@@ -633,6 +676,25 @@ export function VersionComparison({
           </div>
         )}
         <span className="text-xs text-[var(--slate-400)]">{unchangedCount} változatlan</span>
+        {changedCount > 0 && (
+          <span className="text-[11px] text-[var(--slate-500)]">
+            (ebből {qtyChangedCount} mennyiség{!result.ignorePrice && <>, {priceChangedCount} egységár</>})
+          </span>
+        )}
+        {unpricedCount > 0 && (
+          <button
+            onClick={() => setOnlyUnpriced((v) => !v)}
+            title="Árazott verzióban szereplő, egységár nélküli tételek szűrése"
+            className={`flex items-center gap-1.5 text-xs px-2 py-[2px] rounded-[6px] border cursor-pointer transition-colors ${
+              onlyUnpriced
+                ? "bg-orange-100 border-orange-300 text-orange-800"
+                : "border-orange-200 text-orange-700 hover:bg-orange-50"
+            }`}
+          >
+            <CircleDollarSign size={12} />
+            <span className="font-medium">{unpricedCount} nem árazott</span>
+          </button>
+        )}
         <div className="flex-1" />
         {viewMode === "items" && (
           <div className="flex items-center gap-3">
@@ -653,13 +715,25 @@ export function VersionComparison({
         <div className="p-2 bg-[var(--slate-50)] rounded-[6px]">
           <div className="text-[10px] text-[var(--slate-400)] font-semibold uppercase mb-1">{effectiveNameA}</div>
           <div className="text-xs text-[var(--slate-700)]">
-            {result.totalA.count} tétel{!result.ignorePrice && <> · Anyag: {fmt(result.totalA.materialTotal)} · Díj: {fmt(result.totalA.feeTotal)}</>}
+            {result.totalA.count} tétel
+            {pricedA
+              ? <> · Anyag: {fmt(result.totalA.materialTotal)} · Díj: {fmt(result.totalA.feeTotal)} · <strong>Összesen: {fmt(result.totalA.materialTotal + result.totalA.feeTotal)}</strong></>
+              : <span className="text-[var(--slate-400)]"> · árazatlan</span>}
+            {pricedA && result.totalA.unpricedCount > 0 && (
+              <span className="text-orange-700"> · {result.totalA.unpricedCount} nem árazott</span>
+            )}
           </div>
         </div>
         <div className="p-2 bg-[var(--slate-50)] rounded-[6px]">
           <div className="text-[10px] text-[var(--slate-400)] font-semibold uppercase mb-1">{effectiveNameB}</div>
           <div className="text-xs text-[var(--slate-700)]">
-            {result.totalB.count} tétel{!result.ignorePrice && <> · Anyag: {fmt(result.totalB.materialTotal)} · Díj: {fmt(result.totalB.feeTotal)}</>}
+            {result.totalB.count} tétel
+            {pricedB
+              ? <> · Anyag: {fmt(result.totalB.materialTotal)} · Díj: {fmt(result.totalB.feeTotal)} · <strong>Összesen: {fmt(result.totalB.materialTotal + result.totalB.feeTotal)}</strong></>
+              : <span className="text-[var(--slate-400)]"> · árazatlan</span>}
+            {pricedB && result.totalB.unpricedCount > 0 && (
+              <span className="text-orange-700"> · {result.totalB.unpricedCount} nem árazott</span>
+            )}
           </div>
         </div>
       </div>
@@ -697,7 +771,7 @@ export function VersionComparison({
           )
         ) : displayItems.length === 0 ? (
           <div className="flex items-center justify-center h-32 text-sm text-[var(--slate-400)]">
-            Nincs különbség a két verzió között
+            {onlyUnpriced ? "Nincs nem árazott tétel" : "Nincs különbség a két verzió között"}
           </div>
         ) : (
           <table className="w-full border-collapse text-[12px]">
@@ -765,7 +839,7 @@ export function VersionComparison({
           </>
         )}
         {result.ignorePrice && (
-          <span className="text-xs text-[var(--slate-400)] italic">Árazatlan verzió — ár különbözet nem kimutatott</span>
+          <span className="text-xs text-[var(--slate-400)] italic">Árazatlan kiírással összevetve: csak a mennyiségi és szöveges eltérések számítanak módosításnak, az árkülönbözet nem</span>
         )}
       </div>
     </div>
