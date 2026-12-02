@@ -8,6 +8,9 @@ import { mapParsedDataToBudget } from "@/lib/import/budget-mapper";
 import { alignWithParent, nameSimilarity } from "@/lib/budget/item-matcher";
 import { compareVersionContents, compareManyVersionContents } from "@/lib/budget/compare";
 import type { ReconstructedItem, ReconstructedSection } from "@/lib/budget/types";
+import { computeItemTotals, roundTo, toDecimalString, totalsMatch } from "@/lib/budget/money";
+import { validateVersionContent } from "@/lib/budget/storage";
+import type { ExcelParseResult } from "@/lib/import/excel-parser";
 
 let failures = 0;
 function test(name: string, fn: () => void) {
@@ -144,6 +147,220 @@ test("parser: abbreviated headers (Anyag Eár / Díj Eár, M.e.)", () => {
   assert.equal(r.items[0].materialUnitPrice, 10);
   assert.equal(r.items[0].feeUnitPrice, 5);
   assert.equal(r.items[0].materialTotal, 20, "missing total columns are computed");
+});
+
+// ---------------------------------------------------------------- money + preview/import consistency
+
+test("money: rounding follows the database (half away from zero, no float noise)", () => {
+  assert.equal(roundTo(1.005, 2), 1.01);
+  assert.equal(roundTo(-1.005, 2), -1.01);
+  assert.equal(roundTo(2.675, 2), 2.68);
+  assert.equal(roundTo(0.00004, 4), 0);
+  assert.equal(roundTo(123456789.125, 2), 123456789.13);
+  assert.equal(toDecimalString(1.005, 2), "1.01");
+  assert.equal(toDecimalString(-0.00001, 2), "0.00");
+  assert.equal(toDecimalString(12, 4), "12.0000");
+  assert.throws(() => toDecimalString(Number.NaN, 2));
+});
+
+/** The invariant behind the bug report: the preview totals ARE the imported totals. */
+function assertPreviewEqualsImport(r: ExcelParseResult, label: string) {
+  const mapped = mapParsedDataToBudget(r);
+  const preview = { itemCount: r.totals.itemCount, materialTotal: r.totals.materialTotal, feeTotal: r.totals.feeTotal };
+  const imported = computeItemTotals(mapped.items);
+  assert.ok(totalsMatch(preview, imported), `${label}: preview ${JSON.stringify(preview)} ≠ import ${JSON.stringify(imported)}`);
+  for (const [idx, item] of r.items.entries()) {
+    const m = mapped.items[idx];
+    assert.equal(m.quantity, item.quantity, `${label}: quantity of row ${item.sourceRow}`);
+    assert.equal(m.materialUnitPrice, item.materialUnitPrice, `${label}: material price of row ${item.sourceRow}`);
+    assert.equal(m.feeUnitPrice, item.feeUnitPrice, `${label}: fee price of row ${item.sourceRow}`);
+  }
+}
+
+const allIssues = (r: ExcelParseResult) => [...r.readErrors, ...r.formulaErrors];
+
+test("regression: fee columns of any header variant are imported, preview = import", () => {
+  // Fire-alarm style sheets: the fee unit-price header varied, the "Díj összesen"
+  // column was recognised. The preview showed the fee, the import stored 0.
+  const variants: Record<string, string[]> = {
+    "Díj": ["Anyag egységár", "Díj", "Anyag összesen", "Díj összesen"],
+    "Munkadíj": ["Anyag egységár", "Munkadíj", "Anyag összesen", "Munkadíj összesen"],
+    "Díj/egység": ["Anyag/egység", "Díj/egység", "Anyag összesen", "Díj összesen"],
+    "Szerelési díj": ["Anyag egységár", "Szerelési díj", "Anyag összesen", "Szerelési díj összesen"],
+    "Díj egységérték": ["Anyag egységár", "Díj egységérték", "Anyag összesen", "Díj összesen"],
+    "Díj e.á.": ["Anyag e.ár", "Díj e.á.", "Anyag összesen", "Díj összesen"],
+    "Díj Ft/db": ["Anyag egységár", "Díj Ft/db", "Anyag összesen", "Díj összesen"],
+    "Díj egységre": ["Anyag egységár", "Díj egységre", "Anyag összesen", "Díj összesen"],
+  };
+  for (const [label, prices] of Object.entries(variants)) {
+    const r = parseExcelBuffer(book({
+      "Tűzjelző": {
+        aoa: [
+          ["Ssz.", "Tételszám", "Tétel szövege", "Menny.", "Egység", ...prices],
+          [1, "TJ-01", "Optikai füstérzékelő", 10, "db", 12000, 3000, 120000, 30000],
+          [2, "TJ-02", "Kézi jelzésadó", 4, "db", 8000, "2 500 Ft/db", 32000, 10000],
+        ],
+      },
+    }));
+    assert.equal(r.items.length, 2, label);
+    assert.equal(r.totals.feeTotal, 40000, `${label}: fee kept`);
+    assert.equal(r.items[1].feeUnitPrice, 2500, `${label}: "2 500 Ft/db" read`);
+    assertPreviewEqualsImport(r, label);
+  }
+});
+
+test("bare 'Anyag' / 'Díj' headers: unit price first, then total; 'Rezsióradíj' is never a price", () => {
+  const r = parseExcelBuffer(book({
+    "Munka1": {
+      aoa: [
+        ["Ssz.", "Tételszám", "Tétel szövege", "Menny.", "Egység", "Rezsióradíj", "Anyag", "Díj", "Anyag", "Díj"],
+        [1, "A-1", "Tétel", 2, "db", 9000, 100, 50, 200, 100],
+      ],
+    },
+  }));
+  assert.equal(r.items[0].materialUnitPrice, 100);
+  assert.equal(r.items[0].feeUnitPrice, 50);
+  assert.equal(r.items[0].excelMaterialTotal, 200);
+  assert.equal(r.items[0].excelFeeTotal, 100);
+  assert.equal(r.formulaErrors.length, 0, JSON.stringify(r.formulaErrors));
+  assert.ok(r.readErrors.some((e) => /„Rezsióradíj” oszlop/.test(e.message)), "unmapped money column is reported");
+  assertPreviewEqualsImport(r, "bare headers");
+});
+
+test("missing fee unit-price column: derived from 'Díj összesen' and reported", () => {
+  const r = parseExcelBuffer(book({
+    "Tűzjelző": {
+      aoa: [
+        ["Ssz.", "Tételszám", "Tétel szövege", "Menny.", "Egység", "Anyag egységár", "Anyag összesen", "Díj összesen"],
+        [1, "TJ-01", "Hangjelző", 3, "db", 1000, 3000, 10000],
+      ],
+    },
+  }));
+  assert.equal(r.items[0].feeUnitPrice, 3333.33);
+  assert.equal(r.items[0].feeTotal, 9999.99);
+  assert.ok(r.readErrors.some((e) => /díj egységár oszlopa nem azonosítható/.test(e.message)), JSON.stringify(allIssues(r)));
+  assertPreviewEqualsImport(r, "derived column");
+});
+
+test("empty fee unit-price cell with a filled total: derived and reported per row", () => {
+  const r = parseExcelBuffer(book({
+    "Munka1": {
+      aoa: [
+        ["Ssz.", "Tételszám", "Tétel szövege", "Menny.", "Egység", "Anyag egységár", "Díj egységár", "Anyag összesen", "Díj összesen"],
+        [1, "A-1", "Tétel", 4, "db", 100, "", 400, 2000],
+      ],
+    },
+  }));
+  assert.equal(r.items[0].feeUnitPrice, 500);
+  assert.ok(r.formulaErrors.some((e) => e.row === 2 && /Díj egységár üres vagy 0/.test(e.message)), JSON.stringify(r.formulaErrors));
+  assert.ok(r.items[0].priceNotes.length > 0);
+  assertPreviewEqualsImport(r, "derived cell");
+});
+
+test("Excel total contradicting quantity × unit price: imported = quantity × unit price, reported", () => {
+  const r = parseExcelBuffer(book({
+    "Munka1": {
+      aoa: [
+        ["Ssz.", "Tételszám", "Tétel szövege", "Menny.", "Egység", "Anyag egységár", "Díj egységár", "Anyag összesen", "Díj összesen"],
+        [1, "K-1", "Kihúzott tétel", 2, "db", 1000, 500, 0, 0],
+      ],
+    },
+  }));
+  assert.equal(r.items[0].materialTotal, 2000);
+  assert.equal(r.items[0].excelMaterialTotal, 0);
+  assert.equal(r.formulaErrors.filter((e) => /eltérés az Excelben/.test(e.message)).length, 2, JSON.stringify(r.formulaErrors));
+  assert.ok(r.formulaErrors.every((e) => !/Excel érték használva/.test(e.message)), "never claims the Excel value is used");
+  assertPreviewEqualsImport(r, "mismatch");
+});
+
+test("unreadable numbers are reported, never silently zero", () => {
+  const r = parseExcelBuffer(book({
+    "Munka1": {
+      aoa: [
+        ["Ssz.", "Tételszám", "Tétel szövege", "Menny.", "Egység", "Anyag egységár", "Díj egységár"],
+        [1, "A-1", "Tétel", 2, "db", 100, "kb. 2000"],
+        [2, "A-2", "Tétel 2", "10 db", "db", "1.000,50 Ft", "12500,-"],
+      ],
+    },
+  }));
+  assert.ok(r.readErrors.some((e) => e.row === 2 && /Nem értelmezhető díj egységár/.test(e.message)), JSON.stringify(r.readErrors));
+  assert.equal(r.items[1].quantity, 10);
+  assert.equal(r.items[1].materialUnitPrice, 1000.5);
+  assert.equal(r.items[1].feeUnitPrice, 12500);
+  assertPreviewEqualsImport(r, "unreadable");
+});
+
+test("numbers in an unmapped price-like column are reported", () => {
+  const r = parseExcelBuffer(book({
+    "Munka1": {
+      aoa: [
+        ["Ssz.", "Tételszám", "Tétel szövege", "Menny.", "Egység", "Anyag egységár", "Díj egységár", "Szerelés"],
+        [1, "A-1", "Tétel", 2, "db", 100, 0, 700],
+      ],
+    },
+  }));
+  assert.ok(r.readErrors.some((e) => /„Szerelés” oszlop/.test(e.message) && /NEM kerültek importálásra/.test(e.message)), JSON.stringify(r.readErrors));
+});
+
+test("line total column cross-check catches a fee that did not make it", () => {
+  const r = parseExcelBuffer(book({
+    "Munka1": {
+      aoa: [
+        ["Ssz.", "Tételszám", "Tétel szövege", "Menny.", "Egység", "Anyag egységár", "Díj egységár", "Összesen"],
+        [1, "A-1", "Tétel", 2, "db", 100, 50, 300],
+        [2, "A-2", "Tétel", 2, "db", 100, 0, 300],
+      ],
+    },
+  }));
+  const hits = r.formulaErrors.filter((e) => /Sorösszeg eltérés/.test(e.message));
+  assert.equal(hits.length, 1, JSON.stringify(r.formulaErrors));
+  assert.equal(hits[0].row, 3);
+});
+
+test("a data sheet without a recognisable header is reported, not silently dropped", () => {
+  const r = parseExcelBuffer(book({
+    "Gépészet": {
+      aoa: [
+        ["Ssz.", "Tételszám", "Tétel szövege", "Menny.", "Egység", "Anyag egységár", "Díj egységár"],
+        [1, "A-1", "Tétel", 2, "db", 100, 50],
+      ],
+    },
+    "Tűzjelző": {
+      aoa: [
+        ["Poz.", "Leírás", "Darab", "Ft"],
+        [1, "Érzékelő", 10, 12000],
+        [2, "Központ", 1, 450000],
+        [3, "Kábel", 300, 400],
+      ],
+    },
+  }));
+  assert.ok(r.skippedSheets.includes("Tűzjelző"));
+  assert.ok(r.readErrors.some((e) => e.sheet === "Tűzjelző" && /NEM került importálásra/.test(e.message)), JSON.stringify(r.readErrors));
+});
+
+test("chapter row with a subtotal in the total columns is still a chapter", () => {
+  const r = parseExcelBuffer(book({
+    "Munka1": {
+      aoa: [
+        ["Ssz.", "Tételszám", "Tétel szövege", "Menny.", "Egység", "Anyag egységár", "Díj egységár", "Anyag összesen", "Díj összesen"],
+        ["", "71", "Erősáram", "", "", "", "", 200, 100],
+        [1, "71-1", "Kábel", 2, "m", 100, 50, 200, 100],
+      ],
+    },
+  }));
+  assert.equal(r.items.length, 1);
+  assert.equal(r.items[0].subCategory, "71 Erősáram");
+  assert.equal(r.readErrors.length, 0, JSON.stringify(r.readErrors));
+});
+
+test("storage validation refuses numbers that cannot be stored", () => {
+  const base = {
+    itemCode: "x", sequenceNo: 1, itemNumber: "1", name: "A", quantity: 1, unit: "db",
+    materialUnitPrice: 1, feeUnitPrice: 1, notes: "", sectionCode: null, alternativeOfItemCode: null,
+  };
+  assert.equal(validateVersionContent([base], []), null);
+  assert.match(validateVersionContent([{ ...base, feeUnitPrice: Number.NaN }], []) ?? "", /díj egységár/);
+  assert.match(validateVersionContent([{ ...base, quantity: 1e12 }], []) ?? "", /mennyiség/);
 });
 
 // ---------------------------------------------------------------- matcher

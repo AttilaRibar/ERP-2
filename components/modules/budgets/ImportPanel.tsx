@@ -43,6 +43,7 @@ import {
   type VersionType,
 } from "@/server/actions/versions";
 import type { VersionImportIssue, VersionImportIssues } from "@/types/import-issues";
+import { computeItemTotals, totalsMatch, type ItemTotals } from "@/lib/budget/money";
 
 function fmt(n: number): string {
   return new Intl.NumberFormat("hu-HU", { maximumFractionDigits: 0 }).format(n);
@@ -206,19 +207,33 @@ function buildFilteredResult(files: LoadedFile[], sel: SelectionState): ExcelPar
     }
   }
 
-  const readErrors = files.flatMap((f) => {
+  // Issues of the selected sheets / rows, plus every issue of sheets that could
+  // not be imported at all (those can never be selected, but must stay visible).
+  const itemRowsByFile = new Map(
+    files.map((f) => [f.id, new Set(f.parseResult.items.map((i) => issueRowKey(i.sourceSheet, i.sourceRow)))]),
+  );
+  const isRelevant = (f: LoadedFile, issue: ParseIssue) => {
+    if (f.parseResult.skippedSheets.includes(issue.sheet)) return true;
     const selectedSheets = selectedSheetsByFile.get(f.id) ?? new Set<string>();
-    return f.parseResult.readErrors
-      .filter((issue) => selectedSheets.has(issue.sheet))
-      .map((issue) => withFileName(issue, f.fileName));
-  });
+    if (!selectedSheets.has(issue.sheet)) return false;
+    const key = issueRowKey(issue.sheet, issue.row);
+    // Item rows count only when the item is selected; sheet-level and
+    // unrecognised-row issues belong to the selected sheet.
+    if (!itemRowsByFile.get(f.id)?.has(key)) return true;
+    return selectedRowsByFile.get(f.id)?.has(key) ?? false;
+  };
 
-  const formulaErrors = files.flatMap((f) => {
-    const selectedRows = selectedRowsByFile.get(f.id) ?? new Set<string>();
-    return f.parseResult.formulaErrors
-      .filter((issue) => selectedRows.has(issueRowKey(issue.sheet, issue.row)))
-      .map((issue) => withFileName(issue, f.fileName));
-  });
+  const readErrors = files.flatMap((f) =>
+    f.parseResult.readErrors
+      .filter((issue) => isRelevant(f, issue))
+      .map((issue) => withFileName(issue, f.fileName)),
+  );
+
+  const formulaErrors = files.flatMap((f) =>
+    f.parseResult.formulaErrors
+      .filter((issue) => isRelevant(f, issue))
+      .map((issue) => withFileName(issue, f.fileName)),
+  );
 
   // Rebuild sheetSummaries from filtered items
   const sheetMap = new Map<string, { itemCount: number; materialTotal: number; feeTotal: number; subCats: Set<string> }>();
@@ -254,6 +269,42 @@ function buildFilteredResult(files: LoadedFile[], sel: SelectionState): ExcelPar
   };
 }
 
+/**
+ * Everything the import will send, built ONCE from the current file list and
+ * selection. The preview renders these exact numbers and the import submits
+ * this exact object — there is no second computation that could disagree.
+ */
+interface ImportPayload {
+  filtered: ExcelParseResult;
+  mapped: MappedBudgetData;
+  issues: VersionImportIssues;
+  /** Totals of `mapped.items` with the stored-value rules (lib/budget/money.ts). */
+  totals: ItemTotals;
+}
+
+function buildImportPayload(files: LoadedFile[], sel: SelectionState): ImportPayload {
+  const filtered = buildFilteredResult(files, sel);
+  const mapped = mapParsedDataToBudget(filtered);
+  const issues: VersionImportIssues = {
+    readErrors: filtered.readErrors.map((issue) => parseIssueToVersionIssue(issue, "excel_read")),
+    formulaErrors: filtered.formulaErrors.map((issue) => parseIssueToVersionIssue(issue, "formula")),
+    contentErrors: buildContentErrors(filtered.items),
+  };
+  const totals = computeItemTotals(mapped.items);
+  // Internal consistency: the parsed rows and the payload must describe the same money.
+  const parsedTotals: ItemTotals = {
+    itemCount: filtered.items.length,
+    materialTotal: filtered.totals.materialTotal,
+    feeTotal: filtered.totals.feeTotal,
+  };
+  if (!totalsMatch(parsedTotals, totals)) {
+    throw new Error(
+      "Belső ellenőrzési hiba: az előnézet és az importálandó adatok összesítése eltér. Az import nem indítható.",
+    );
+  }
+  return { filtered, mapped, issues, totals };
+}
+
 function parseIssueToVersionIssue(
   issue: ParseIssue,
   category: "excel_read" | "formula",
@@ -266,10 +317,6 @@ function parseIssueToVersionIssue(
     row: issue.row,
     rawData: issue.rawData,
   };
-}
-
-function buildEmptyImportIssues(): VersionImportIssues {
-  return { readErrors: [], formulaErrors: [], contentErrors: [] };
 }
 
 function hasImportIssues(issues: VersionImportIssues): boolean {
@@ -427,9 +474,9 @@ export function ImportPanel({ budgetId, onClose, onImported, restoreVersionId, r
   const [importError, setImportError] = useState<string | null>(null);
   const [importedVersion, setImportedVersion] = useState<VersionInfo | null>(null);
   const [matchSummary, setMatchSummary] = useState<MatchSummary | null>(null);
-  const [filteredResult, setFilteredResult] = useState<ExcelParseResult | null>(null);
-  const [mappedData, setMappedData] = useState<MappedBudgetData | null>(null);
-  const [importIssues, setImportIssues] = useState<VersionImportIssues>(buildEmptyImportIssues());
+  /** The payload that was actually submitted (snapshot of `importPayload` at import time). */
+  const [submittedPayload, setSubmittedPayload] = useState<ImportPayload | null>(null);
+  const [storedTotals, setStoredTotals] = useState<ItemTotals | null>(null);
   const [fileSaveWarning, setFileSaveWarning] = useState<string | null>(null);
 
   // Restore-from-file state (only used when restoreVersionId is set)
@@ -729,16 +776,13 @@ export function ImportPanel({ budgetId, onClose, onImported, restoreVersionId, r
     setStep(loadedFiles.length > 0 ? "preview" : "upload");
   }, [existingVersions.length, loadedFiles.length, parentId, selectedBudgetId, selectedProjectId, versionName]);
 
-  const startImport = useCallback(async (
-    filtered: ExcelParseResult,
-    mapped: MappedBudgetData,
-    issues: VersionImportIssues,
-  ) => {
+  const startImport = useCallback(async (payload: ImportPayload) => {
     if (!selectedBudgetId || !versionName.trim()) return;
 
     setStep("importing");
     setImportError(null);
     setFileSaveWarning(null);
+    setStoredTotals(null);
 
     try {
       const result = await importVersionWithItems({
@@ -747,12 +791,23 @@ export function ImportPanel({ budgetId, onClose, onImported, restoreVersionId, r
         versionName: versionName.trim(),
         versionType,
         partnerId,
-        sections: mapped.sections,
-        items: mapped.items,
-        importIssues: hasImportIssues(issues) ? issues : null,
+        sections: payload.mapped.sections,
+        items: payload.mapped.items,
+        importIssues: hasImportIssues(payload.issues) ? payload.issues : null,
+        expectedTotals: payload.totals,
       });
 
       if (result.success && result.data) {
+        // The server already refuses any mismatch; this is a last, visible guard.
+        if (!result.storedTotals || !totalsMatch(result.storedTotals, payload.totals)) {
+          setImportError(
+            "Az import lefutott, de a szerver nem igazolta vissza, hogy a tárolt összegek megegyeznek az előnézettel. " +
+            "Ellenőrizd a létrejött verziót, és jelezd a hibát!",
+          );
+          setStep("error");
+          return;
+        }
+        setStoredTotals(result.storedTotals);
         // Auto-save the original uploaded files to the version so the full
         // (unfiltered) state can be restored later, even if items were filtered out.
         if (loadedFiles.length > 0) {
@@ -791,20 +846,23 @@ export function ImportPanel({ budgetId, onClose, onImported, restoreVersionId, r
     }
   }, [loadedFiles, parentId, partnerId, selectedBudgetId, versionName, versionType]);
 
-  // Build filtered result + mapped data, then import into the already selected target.
+  // The single source of truth for both the preview and the import.
+  const payloadState = useMemo((): { payload: ImportPayload | null; error: string | null } => {
+    if (loadedFiles.length === 0) return { payload: null, error: null };
+    try {
+      return { payload: buildImportPayload(loadedFiles, selection), error: null };
+    } catch (err) {
+      return { payload: null, error: err instanceof Error ? err.message : "Ismeretlen hiba az import előkészítésekor" };
+    }
+  }, [loadedFiles, selection]);
+  const importPayload = payloadState.payload;
+
+  // Import exactly the payload the preview is showing.
   const handlePreviewContinue = useCallback(async () => {
-    const filtered = buildFilteredResult(loadedFiles, selection);
-    const mapped = mapParsedDataToBudget(filtered);
-    const issues: VersionImportIssues = {
-      readErrors: filtered.readErrors.map((issue) => parseIssueToVersionIssue(issue, "excel_read")),
-      formulaErrors: filtered.formulaErrors.map((issue) => parseIssueToVersionIssue(issue, "formula")),
-      contentErrors: buildContentErrors(filtered.items),
-    };
-    setFilteredResult(filtered);
-    setMappedData(mapped);
-    setImportIssues(issues);
-    await startImport(filtered, mapped, issues);
-  }, [loadedFiles, selection, startImport]);
+    if (!importPayload) return;
+    setSubmittedPayload(importPayload);
+    await startImport(importPayload);
+  }, [importPayload, startImport]);
 
   const selectedCount = useMemo(() => countSelected(loadedFiles, selection), [loadedFiles, selection]);
 
@@ -944,6 +1002,8 @@ export function ImportPanel({ budgetId, onClose, onImported, restoreVersionId, r
         {(step === "upload" || step === "preview") && (
           <PreviewStep
             loadedFiles={loadedFiles}
+            payload={importPayload}
+            payloadError={payloadState.error}
             selection={selection}
             selectedCount={selectedCount}
             targetLabel={`${selectedProject?.projectCode ? `${selectedProject.projectCode} ` : ""}${selectedProject?.name ?? "Projekt"} / ${selectedBudget?.name ?? "Költségvetés"}`}
@@ -977,12 +1037,12 @@ export function ImportPanel({ budgetId, onClose, onImported, restoreVersionId, r
             <Loader2 size={36} className="animate-spin text-[var(--indigo-500)]" />
             <p className="text-sm text-[var(--slate-600)]">Importálás folyamatban…</p>
             <p className="text-xs text-[var(--slate-400)]">
-              {filteredResult?.totals.itemCount ?? 0} tétel és {mappedData?.sections.length ?? 0} szekció létrehozása
+              {submittedPayload?.totals.itemCount ?? 0} tétel és {submittedPayload?.mapped.sections.length ?? 0} szekció létrehozása
             </p>
           </div>
         )}
 
-        {step === "done" && importedVersion && filteredResult && (
+        {step === "done" && importedVersion && submittedPayload && storedTotals && (
           <div className="flex flex-col items-center justify-center p-12 gap-4">
             <div className="w-14 h-14 rounded-full bg-[var(--emerald-100)] flex items-center justify-center">
               <CheckCircle2 size={28} className="text-[var(--emerald-600)]" />
@@ -992,12 +1052,16 @@ export function ImportPanel({ budgetId, onClose, onImported, restoreVersionId, r
             </h3>
             <p className="text-sm text-[var(--slate-500)] text-center max-w-sm">
               A <strong>{importedVersion.versionName}</strong> verzió létrehozva{" "}
-              {filteredResult.totals.itemCount} tétellel.
+              {storedTotals.itemCount} tétellel.
             </p>
             <div className="text-xs text-[var(--slate-400)] space-y-0.5 text-center">
-              <div>Anyag: <strong className="text-[var(--slate-600)]">{fmt(filteredResult.totals.materialTotal)} Ft</strong></div>
-              <div>Díj: <strong className="text-[var(--slate-600)]">{fmt(filteredResult.totals.feeTotal)} Ft</strong></div>
-              <div>Összesen: <strong className="text-[var(--indigo-600)]">{fmt(filteredResult.totals.materialTotal + filteredResult.totals.feeTotal)} Ft</strong></div>
+              <div>Anyag: <strong className="text-[var(--slate-600)]">{fmt(storedTotals.materialTotal)} Ft</strong></div>
+              <div>Díj: <strong className="text-[var(--slate-600)]">{fmt(storedTotals.feeTotal)} Ft</strong></div>
+              <div>Összesen: <strong className="text-[var(--indigo-600)]">{fmt(storedTotals.materialTotal + storedTotals.feeTotal)} Ft</strong></div>
+            </div>
+            <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--emerald-50)] border border-[var(--emerald-200)] text-xs text-[var(--emerald-700)]">
+              <CheckCircle2 size={13} />
+              Ellenőrizve: az adatbázisban tárolt tételek és összegek pontosan megegyeznek az előnézettel.
             </div>
             {matchSummary && (
               <div className="px-3 py-2 rounded-lg bg-[var(--slate-50)] border border-[var(--slate-200)] text-xs text-[var(--slate-600)] text-center max-w-md">
@@ -1010,7 +1074,7 @@ export function ImportPanel({ budgetId, onClose, onImported, restoreVersionId, r
                 )}
               </div>
             )}
-            {hasImportIssues(importIssues) && (
+            {hasImportIssues(submittedPayload.issues) && (
               <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-700">
                 <AlertTriangle size={13} />
                 Az import ellenőrzési hibái mentve lettek a verzióhoz.
@@ -1159,6 +1223,8 @@ function DropZone({
 
 function PreviewStep({
   loadedFiles,
+  payload,
+  payloadError,
   selection,
   selectedCount,
   targetLabel,
@@ -1186,6 +1252,8 @@ function PreviewStep({
   loading,
 }: {
   loadedFiles: LoadedFile[];
+  payload: ImportPayload | null;
+  payloadError: string | null;
   selection: SelectionState;
   selectedCount: number;
   targetLabel: string;
@@ -1213,16 +1281,10 @@ function PreviewStep({
   loading: boolean;
 }) {
   const hasFiles = loadedFiles.length > 0;
-  const selectedPreviewResult = useMemo(
-    () => hasFiles ? buildFilteredResult(loadedFiles, selection) : null,
-    [hasFiles, loadedFiles, selection],
-  );
-  const previewContentErrors = useMemo(
-    () => selectedPreviewResult ? buildContentErrors(selectedPreviewResult.items) : [],
-    [selectedPreviewResult],
-  );
-  const allReadErrors = selectedPreviewResult?.readErrors ?? [];
-  const allFormulaErrors = selectedPreviewResult?.formulaErrors ?? [];
+  // Issues exactly as they will be saved with the version.
+  const allReadErrors = payload?.issues.readErrors ?? [];
+  const allFormulaErrors = payload?.issues.formulaErrors ?? [];
+  const previewContentErrors = payload?.issues.contentErrors ?? [];
   const totalIssueCount = allReadErrors.length + allFormulaErrors.length + previewContentErrors.length;
   const allSkipped = loadedFiles.flatMap((f) => f.parseResult.skippedSheets);
 
@@ -1231,32 +1293,11 @@ function PreviewStep({
   const totalMat = loadedFiles.reduce((s, f) => s + f.parseResult.totals.materialTotal, 0);
   const totalFee = loadedFiles.reduce((s, f) => s + f.parseResult.totals.feeTotal, 0);
 
-  // Totals for selected (to-be-imported) items only
-  const selectedTotals = useMemo(() => {
-    let mat = 0;
-    let fee = 0;
-    for (const f of loadedFiles) {
-      const fileSel = selection.get(f.id);
-      if (!fileSel) continue;
-      for (const [mainCat, mainVal] of fileSel) {
-        if (!mainVal.selected) continue;
-        for (const [, subVal] of mainVal.subCats) {
-          if (!subVal.selected) continue;
-          for (const [seqNo, checked] of subVal.items) {
-            if (!checked) continue;
-            const item = f.parseResult.items.find(
-              (i) => i.sequenceNo === seqNo && i.mainCategory === mainCat
-            );
-            if (item) {
-              mat += item.materialTotal;
-              fee += item.feeTotal;
-            }
-          }
-        }
-      }
-    }
-    return { mat, fee };
-  }, [loadedFiles, selection]);
+  // Totals of exactly what will be sent to the server (the import payload).
+  const selectedTotals = {
+    mat: payload?.totals.materialTotal ?? 0,
+    fee: payload?.totals.feeTotal ?? 0,
+  };
 
   return (
     <div className="p-5 space-y-4">
@@ -1312,6 +1353,13 @@ function PreviewStep({
         </div>
       )}
 
+      {payloadError && (
+        <div className="flex items-start gap-2 px-4 py-3 rounded-lg bg-red-50 border border-red-200">
+          <XCircle size={16} className="text-red-500 mt-0.5 shrink-0" />
+          <p className="text-sm text-red-700">{payloadError}</p>
+        </div>
+      )}
+
       {/* File list with selection trees */}
       {hasFiles && (
         <>
@@ -1337,7 +1385,7 @@ function PreviewStep({
                 </tr>
                 <tr className="bg-[var(--indigo-50)]">
                   <td className="px-3 py-2 font-medium text-[var(--indigo-700)]">Importálandó</td>
-                  <td className="px-3 py-2 text-right tabular-nums font-semibold text-[var(--indigo-700)]">{fmt(selectedCount)}</td>
+                  <td className="px-3 py-2 text-right tabular-nums font-semibold text-[var(--indigo-700)]">{fmt(payload?.totals.itemCount ?? 0)}</td>
                   <td className="px-3 py-2 text-right tabular-nums text-[var(--emerald-700)]">{fmt(selectedTotals.mat)} Ft</td>
                   <td className="px-3 py-2 text-right tabular-nums text-[var(--amber-700)]">{fmt(selectedTotals.fee)} Ft</td>
                   <td className="px-3 py-2 text-right tabular-nums font-bold text-[var(--indigo-800)]">{fmt(selectedTotals.mat + selectedTotals.fee)} Ft</td>
@@ -1538,7 +1586,14 @@ function PreviewStep({
                                                 <td className="px-2 py-0.5 text-[var(--slate-500)]">{item.unit}</td>
                                                 <td className="px-2 py-0.5 text-right tabular-nums text-[var(--slate-600)]">{fmt(item.materialUnitPrice)}</td>
                                                 <td className="px-2 py-0.5 text-right tabular-nums text-[var(--slate-600)]">{fmt(item.feeUnitPrice)}</td>
-                                                <td className="px-2 py-0.5 text-right tabular-nums text-[var(--slate-600)]">{fmt(item.materialTotal + item.feeTotal)}</td>
+                                                <td className="px-2 py-0.5 text-right tabular-nums text-[var(--slate-600)] whitespace-nowrap">
+                                                  {item.priceNotes.length > 0 && (
+                                                    <span title={item.priceNotes.join("\n")} className="inline-flex align-middle mr-1 cursor-help">
+                                                      <AlertTriangle size={10} className="text-amber-500" />
+                                                    </span>
+                                                  )}
+                                                  {fmt(item.materialTotal + item.feeTotal)}
+                                                </td>
                                               </tr>
                                             );
                                           })}
@@ -1600,7 +1655,10 @@ function PreviewStep({
           >
             <AlertTriangle size={12} className="text-amber-500" />
             <span className="text-xs text-amber-700 font-medium flex-1 text-left">
-              {totalIssueCount} import ellenőrzési hiba
+              {totalIssueCount} import ellenőrzési hiba — importálás előtt nézd át!
+              <span className="ml-2 font-normal text-amber-600">
+                beolvasás: {allReadErrors.length} · ár / képlet: {allFormulaErrors.length} · tartalom: {previewContentErrors.length}
+              </span>
             </span>
             {showWarnings ? <ChevronDown size={12} className="text-amber-400" /> : <ChevronRight size={12} className="text-amber-400" />}
           </button>
@@ -1619,11 +1677,11 @@ function PreviewStep({
         <div className="flex items-center justify-end pt-2 border-t border-[var(--slate-100)]">
           <button
             onClick={onContinue}
-            disabled={loading || selectedCount === 0}
+            disabled={loading || selectedCount === 0 || !payload}
             className="flex items-center gap-1.5 px-5 py-2 rounded-lg bg-[var(--indigo-600)] text-white text-xs font-medium hover:bg-[var(--indigo-700)] transition-colors disabled:opacity-50 cursor-pointer"
           >
             {loading ? <Loader2 size={12} className="animate-spin" /> : null}
-            Importálás indítása ({selectedCount} tétel)
+            Importálás indítása ({payload?.totals.itemCount ?? 0} tétel)
           </button>
         </div>
       )}

@@ -1,10 +1,11 @@
 "use client";
 
 import { useState, useEffect, useRef } from "react";
-import { LogOut, ChevronDown, FolderKanban, X } from "lucide-react";
+import { LogOut, ChevronDown, FolderKanban, X, MessageSquarePlus } from "lucide-react";
 import { logoutAction } from "@/server/actions/auth";
 import { getProjectsForSelect } from "@/server/actions/projects";
 import { useProjectStore, type ProjectOption } from "@/stores/project-store";
+import { useFeedbackStore } from "@/stores/feedback-store";
 import { GlobalSearch } from "./GlobalSearch";
 
 interface TopNavProps {
@@ -38,6 +39,7 @@ export function TopNav({ userName, userEmail }: TopNavProps) {
   const initials = getInitials(userName ?? userEmail ?? "");
 
   const { selectedProject, projects, loaded, setSelectedProject, setProjects } = useProjectStore();
+  const openFeedback = useFeedbackStore((s) => s.openDialog);
   const [dropdownOpen, setDropdownOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
 
@@ -82,6 +84,16 @@ export function TopNav({ userName, userEmail }: TopNavProps) {
 
       {/* Right section */}
       <div className="ml-auto flex items-center gap-[10px]">
+        {/* Feedback: bug report / improvement idea with screenshots */}
+        <button
+          type="button"
+          onClick={openFeedback}
+          title="Hiba jelzése vagy fejlesztési javaslat küldése"
+          className="flex items-center gap-[6px] border border-[var(--slate-600)] text-[var(--slate-200)] text-xs px-[10px] py-1 rounded-[6px] whitespace-nowrap hover:bg-[var(--slate-700)] hover:text-white transition-colors cursor-pointer"
+        >
+          <MessageSquarePlus size={13} className="shrink-0" />
+          <span className="hidden md:inline">Visszajelzés</span>
+        </button>
         {/* Project selector */}
         <div className="relative" ref={dropdownRef}>
           <button

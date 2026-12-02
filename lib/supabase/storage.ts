@@ -60,3 +60,21 @@ export async function createSignedDownloadUrl(
   if (!data?.signedUrl) throw new Error("Supabase Storage did not return a signed URL");
   return data.signedUrl;
 }
+
+/**
+ * Creates short-lived signed URLs for viewing objects inline (e.g. images in
+ * an <img> tag). Returns a map path → URL; paths that failed are missing.
+ */
+export async function createSignedViewUrls(
+  paths: string[],
+  expiresIn: number = 15 * 60
+): Promise<Map<string, string>> {
+  const result = new Map<string, string>();
+  if (paths.length === 0) return result;
+  const { data, error } = await bucket().createSignedUrls(paths, expiresIn);
+  if (error) throw error;
+  for (const entry of data ?? []) {
+    if (entry.path && entry.signedUrl && !entry.error) result.set(entry.path, entry.signedUrl);
+  }
+  return result;
+}

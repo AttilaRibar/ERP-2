@@ -138,6 +138,48 @@ The script is idempotent and fails if any table or view is still reachable by
 the Data API roles. Any future table in `public` must also get
 `ENABLE ROW LEVEL SECURITY`.
 
+### Excel import integrity
+
+The import preview and the stored version always show the same numbers:
+
+- `lib/budget/money.ts` is the single rule set: quantities are rounded to 4,
+  unit prices to 2 decimals (the database precision), and every line total is
+  quantity × unit price. The parser, the preview, the import payload and the
+  server use it — nobody shows an Excel-stored total as if it were imported.
+- The preview renders, and the import sends, one and the same payload object.
+  The server recomputes its totals and refuses the import if they differ, then
+  reads every stored row back inside the transaction and compares it field by
+  field, plus the database's own totals (`insertVerifiedVersion` in
+  `lib/budget/storage.ts`). Any difference rolls the import back.
+- The parser never drops money silently: a missing unit price is derived from
+  the Excel line total (and reported), totals that contradict
+  quantity × unit price, unreadable numbers, numbers in unrecognised price-like
+  columns and sheets without a recognisable header are all reported as import
+  issues and saved with the version.
+
+```bash
+npx tsx scripts/test-budget-engine.ts                          # pure checks
+DATABASE_URL=postgres://... npx tsx scripts/test-import-db.ts  # throw-away DB with the schema pushed
+```
+
+### User feedback (migration 021)
+
+The **Visszajelzés** button in the top bar lets every user send a bug report or
+an improvement idea with a description and screenshots (drag & drop, file
+picker or Ctrl+V from the clipboard). The active tab, open tabs, browser and
+window size are attached automatically. Rows go to `feedback`, screenshots to
+the `budget-files` bucket under `feedback/` with their metadata in
+`feedback_attachments`. The **Visszajelzések** tab lists the user's own
+feedback; admins (`erp-admin`) see everyone's and can set the status and reply.
+For a quick look straight from SQL: `SELECT * FROM v_feedback_overview ORDER BY created_at DESC;`
+
+```bash
+DATABASE_URL=... node scripts/migrate-021.mjs
+```
+
+Server Actions accept request bodies up to 60 MB (`next.config.ts`, kept equal
+to `proxyClientMaxBodySize`) so large imports, source files and screenshots fit.
+
 ## AI Provider
 
 The ERP assistant uses LangChain with OpenRouter's OpenAI-compatible API.

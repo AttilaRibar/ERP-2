@@ -8,11 +8,13 @@ import type { VersionImportIssues } from "@/types/import-issues";
 import type { BudgetItemInput, SectionInput, VersionType } from "@/lib/budget/types";
 import { alignWithParent, type MatchSummary } from "@/lib/budget/item-matcher";
 import {
+  describeTotals,
+  insertVerifiedVersion,
   loadVersionItems,
   loadVersionSections,
   validateVersionContent,
-  writeVersionContent,
 } from "@/lib/budget/storage";
+import { computeItemTotals, totalsMatch, type ItemTotals } from "@/lib/budget/money";
 import { getPartnersForVersionSelect, getVersionInfo, type VersionInfo } from "./versions";
 
 export { getPartnersForVersionSelect };
@@ -26,6 +28,11 @@ export interface ImportVersionInput {
   sections: SectionInput[];
   items: BudgetItemInput[];
   importIssues?: VersionImportIssues | null;
+  /**
+   * Totals the user saw in the import preview, computed from exactly these
+   * items. The server recomputes them and refuses the import on any mismatch.
+   */
+  expectedTotals: ItemTotals;
 }
 
 export interface ImportVersionResult {
@@ -33,7 +40,25 @@ export interface ImportVersionResult {
   data?: VersionInfo;
   /** How the imported rows were recognised against the parent version (null for a root import). */
   matchSummary?: MatchSummary | null;
+  /** Totals read back from the database after the import (verified against the preview). */
+  storedTotals?: ItemTotals;
   error?: string;
+}
+
+/** Section references must resolve inside the imported content. */
+function validateReferences(items: BudgetItemInput[], sections: SectionInput[]): string | null {
+  const sectionCodes = new Set(sections.map((s) => s.sectionCode));
+  for (const section of sections) {
+    if (section.parentSectionCode && !sectionCodes.has(section.parentSectionCode)) {
+      return `A(z) „${section.name}” fejezet szülő fejezete hiányzik az importból`;
+    }
+  }
+  for (const item of items) {
+    if (item.sectionCode && !sectionCodes.has(item.sectionCode)) {
+      return `A(z) „${item.itemNumber || item.name}” tétel fejezete hiányzik az importból`;
+    }
+  }
+  return null;
 }
 
 function normalizeImportIssues(
@@ -75,8 +100,11 @@ export async function importVersionWithItems(
   if (!versionName || versionName.trim().length === 0) {
     return { success: false, error: "A verzió neve kötelező" };
   }
-  if (input.items.length === 0) {
+  if (!Array.isArray(input.items) || !Array.isArray(input.sections) || input.items.length === 0) {
     return { success: false, error: "Nincsenek importálható tételek" };
+  }
+  if (!input.expectedTotals) {
+    return { success: false, error: "Hiányzik az előnézet összesítése — az import nem ellenőrizhető" };
   }
   if (!["offer", "contracted", "unpriced"].includes(versionType)) {
     return { success: false, error: "Érvénytelen verziótípus" };
@@ -91,6 +119,21 @@ export async function importVersionWithItems(
     if (!parentVersion || parentVersion.budgetId !== budgetId) {
       return { success: false, error: "A szülő verzió nem ehhez a költségvetéshez tartozik" };
     }
+  }
+
+  // 1) Same data as the preview? Recompute the totals from the received items
+  //    with the shared rules and compare them with what the user saw.
+  const contentError = validateVersionContent(input.items, input.sections) ?? validateReferences(input.items, input.sections);
+  if (contentError) return { success: false, error: contentError };
+  const receivedTotals = computeItemTotals(input.items);
+  if (!totalsMatch(receivedTotals, input.expectedTotals)) {
+    console.error("Import totals mismatch", { expected: input.expectedTotals, received: receivedTotals });
+    return {
+      success: false,
+      error:
+        `A szerverre érkezett adatok eltérnek az előnézettől (előnézet: ${describeTotals(input.expectedTotals)}; ` +
+        `érkezett: ${describeTotals(receivedTotals)}). Az import nem történt meg.`,
+    };
   }
 
   let sections = input.sections;
@@ -114,25 +157,22 @@ export async function importVersionWithItems(
   try {
     const importIssues = normalizeImportIssues(input.importIssues);
 
-    const createdId = await db.transaction(async (tx) => {
-      const [created] = await tx
-        .insert(versions)
-        .values({
-          budgetId,
-          parentId,
-          versionName: versionName.trim(),
-          versionType,
-          partnerId,
-          importIssues,
-        })
-        .returning({ id: versions.id });
-      await writeVersionContent(tx, created.id, items, sections);
-      return created.id;
+    // Insert + read back + compare in one transaction (rolled back on any difference).
+    const { versionId: createdId, storedTotals } = await insertVerifiedVersion({
+      budgetId,
+      parentId,
+      versionName: versionName.trim(),
+      versionType,
+      partnerId,
+      importIssues,
+      items,
+      sections,
+      expectedTotals: input.expectedTotals,
     });
 
     const info = await getVersionInfo(createdId);
     if (!info) throw new Error("Az importált verzió nem olvasható vissza");
-    return { success: true, data: info, matchSummary };
+    return { success: true, data: info, matchSummary, storedTotals };
   } catch (err) {
     console.error("Import error:", err);
     return {

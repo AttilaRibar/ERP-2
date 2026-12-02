@@ -10,8 +10,25 @@
  *                      … | Anyag | Díj     | Anyag | Díj
  *  - egyösszegű ár:    … | Egységár | Összesen  (anyag/díj bontás nélkül → az anyag mezőbe kerül)
  * The "összesen" columns are optional; when missing they are computed.
+ *
+ * Data integrity rules — what the preview shows is exactly what gets stored:
+ *  - Quantities and unit prices are rounded to the database precision here
+ *    (see lib/budget/money.ts) and every line total is quantity × unit price.
+ *    No code path ever shows an Excel-stored total as if it were imported.
+ *  - When a unit price is missing but the Excel line total is filled in, the
+ *    unit price is derived from the total (total / quantity) and reported.
+ *  - Every discrepancy is reported as an issue: totals that disagree with
+ *    quantity × unit price, unreadable numbers, price-like columns that could
+ *    not be mapped, sheets that could not be read at all.
  */
 import * as XLSX from "xlsx";
+import {
+  PRICE_SCALE,
+  QUANTITY_SCALE,
+  lineTotal,
+  normalizeQuantity,
+  normalizeUnitPrice,
+} from "@/lib/budget/money";
 
 // ---- Public types ----
 
@@ -20,14 +37,23 @@ export interface ParsedBudgetItem {
   sequenceNo: number;
   itemNumber: string;
   name: string;
+  /** Rounded to the stored precision (4 decimals). */
   quantity: number;
   unit: string;
+  /** Rounded to the stored precision (2 decimals). */
   materialUnitPrice: number;
+  /** Rounded to the stored precision (2 decimals). */
   feeUnitPrice: number;
-  /** Computed: quantity × materialUnitPrice */
+  /** quantity × materialUnitPrice — exactly what the stored version will show. */
   materialTotal: number;
-  /** Computed: quantity × feeUnitPrice */
+  /** quantity × feeUnitPrice — exactly what the stored version will show. */
   feeTotal: number;
+  /** "Anyag összesen" as written in the Excel (null if the sheet/cell has none). Reference only. */
+  excelMaterialTotal: number | null;
+  /** "Díj összesen" as written in the Excel (null if the sheet/cell has none). Reference only. */
+  excelFeeTotal: number | null;
+  /** Short, human readable notes about price problems in this row (derived price, mismatch …). */
+  priceNotes: string[];
   /** Main category (worksheet name) */
   mainCategory: string;
   /** Sub-category within the worksheet (e.g. "71 Elektromosenergia-ellátás") */
@@ -40,7 +66,7 @@ export interface ParsedBudgetItem {
   sourceFileName?: string;
 }
 
-/** Detailed parser diagnostic tied to a concrete Excel row. */
+/** Detailed parser diagnostic tied to a concrete Excel row (row 0 = whole sheet). */
 export interface ParseIssue {
   sheet: string;
   row: number;
@@ -62,7 +88,7 @@ export interface ExcelParseResult {
   skippedSheets: string[];
   /** Per-sheet summary */
   sheetSummaries: SheetSummary[];
-  /** Grand totals */
+  /** Grand totals (quantity × unit price, stored precision) */
   totals: {
     materialTotal: number;
     feeTotal: number;
@@ -93,7 +119,7 @@ export interface ExcelParseStrategy {
  * Column mapping for a sheet — detected dynamically from the header row.
  * Absent columns are -1 (or null for ITEM_NUM).
  * Required: NAME, QUANTITY, UNIT and at least one price column
- * (MAT_UNIT, FEE_UNIT or the combined UNIT_PRICE).
+ * (MAT_UNIT, FEE_UNIT, MAT_TOTAL, FEE_TOTAL or the combined UNIT_PRICE).
  */
 interface ColumnMap {
   /** Sequence number column. -1 if absent. */
@@ -107,10 +133,18 @@ interface ColumnMap {
   FEE_UNIT: number;
   MAT_TOTAL: number;
   FEE_TOTAL: number;
-  /** Combined (anyag + díj) unit price — only used when MAT_UNIT/FEE_UNIT are absent. */
+  /**
+   * Combined (anyag + díj) unit price. Imported (as material) only when there
+   * is no anyag/díj split; with a split it is a cross-check column.
+   */
   UNIT_PRICE: number;
-  /** Combined line total — only used together with UNIT_PRICE. */
+  /**
+   * Combined line total. With a split it is a cross-check: anyag + díj of the
+   * row must add up to it.
+   */
   TOTAL: number;
+  /** Header text per column (merged for two-row headers). */
+  headers: string[];
 }
 
 /** Normalize a header cell for matching: lowercase, collapse whitespace, drop trailing ":" / "*". */
@@ -120,9 +154,30 @@ function normHeader(c: unknown): string {
 }
 
 const RE_ANYAG = /anyag/;
-const RE_DIJ = /(d[ií]j|munkad[ií]j|b[eé]r)/;
-const RE_OSSZ = /([oö]ssz|[eé]rt[eé]k)/; // összeg / összesen / érték
-const RE_EGYSAR = /(egys[eé]g\s*[aá]r|egys[eé]gre|egys\.?\s*[aá]r|egys[.\s]|^egys[eé]g$|^[aá]r$|(^|\s)e\.?\s?[aá]r)/;
+const RE_DIJ = /(d[ií]j|munkad[ií]j|b[eé]r(?![a-záéíóöőúüű]))/;
+// összeg / összesen / érték — but "egységérték" is a unit price, not a total
+const RE_OSSZ = /([oö]ssz|(?<!egys[eé]g\s?)[eé]rt[eé]k)/;
+const RE_EGYSAR = new RegExp(
+  [
+    "egys[eé]g\\s*[aá]r",
+    "egys[eé]gre",
+    "egys[eé]g\\s*[eé]rt[eé]k",
+    "egys[eé]gnyi",
+    "egys\\.?\\s*[aá]r",
+    "egys[.\\s]",
+    "^egys[eé]g$",
+    "^[aá]r$",
+    "(^|\\s)e\\.?\\s?[aá](r|\\.|$|\\s)", // e.ár, e. ár, eár, e.á.
+    "\\/\\s*(egys|db|m|me)\\b", //        díj/egység, anyag/db
+    "(ft|huf|eur|€)\\s*\\/", //            Ft/db, Ft / m
+  ].join("|"),
+);
+/** A header that is nothing but "Anyag" / "Anyagár" (optionally with a unit in brackets). */
+const RE_BARE_MAT = /^anyag(\s*[aá]r)?(\s*\(.+\))?$/;
+/** A header that is nothing but "Díj" / "Munkadíj" / "Szerelési díj" / "Bér" / "Munkabér". */
+const RE_BARE_FEE = /^((munka|szerel[eé]si\s*)?d[ií]j|(munka)?b[eé]r)(\s*\(.+\))?$/;
+/** Header words that make an unmapped column look like it carries money. */
+const RE_PRICE_LIKE = /(anyag|d[ií]j|b[eé]r(?![a-záéíóöőúüű])|[aá]r(\s|$|\.)|[oö]ssz|[eé]rt[eé]k|ft|huf|eur|szerel|k[oö]lts[eé]g)/;
 
 /**
  * Role-based header detection.
@@ -139,6 +194,7 @@ function detectColumnMap(row: unknown[] | undefined): ColumnMap | null {
   const map: ColumnMap = {
     SSZ: -1, ITEM_NUM: null, NAME: -1, QUANTITY: -1, UNIT: -1,
     MAT_UNIT: -1, FEE_UNIT: -1, MAT_TOTAL: -1, FEE_TOTAL: -1, UNIT_PRICE: -1, TOTAL: -1,
+    headers: row.map((c) => (typeof c === "string" ? c.replace(/\s+/g, " ").trim() : "")),
   };
 
   for (let i = 0; i < cells.length; i++) {
@@ -196,28 +252,54 @@ function detectColumnMap(row: unknown[] | undefined): ColumnMap | null {
     ) { map.NAME = i; continue; }
   }
 
-  // If NAME wasn't matched explicitly, infer it as the first unassigned non-empty header cell.
-  if (map.NAME < 0) {
-    const used = new Set<number>([
-      map.SSZ, map.ITEM_NUM ?? -1, map.QUANTITY, map.UNIT, map.MAT_UNIT, map.FEE_UNIT,
-      map.MAT_TOTAL, map.FEE_TOTAL, map.UNIT_PRICE, map.TOTAL,
-    ]);
+  const used = () => new Set<number>([
+    map.SSZ, map.ITEM_NUM ?? -1, map.NAME, map.QUANTITY, map.UNIT, map.MAT_UNIT, map.FEE_UNIT,
+    map.MAT_TOTAL, map.FEE_TOTAL, map.UNIT_PRICE, map.TOTAL,
+  ]);
+
+  // Bare "Anyag" / "Díj" / "Munkadíj" / "Szerelési díj" headers (no "egységár" /
+  // "összesen" word): the first one is the unit price, a second one (after the
+  // unit price was found) the line total. Only these exact words qualify, so a
+  // "Rezsióradíj" or "Bérköltség" column is never taken for a price.
+  {
+    const taken = used();
     for (let i = 0; i < cells.length; i++) {
-      if (used.has(i)) continue;
-      if (cells[i].length > 0) { map.NAME = i; break; }
+      const c = cells[i];
+      if (!c || taken.has(i)) continue;
+      if (RE_BARE_FEE.test(c)) {
+        if (map.FEE_UNIT < 0) map.FEE_UNIT = i;
+        else if (map.FEE_TOTAL < 0) map.FEE_TOTAL = i;
+        else continue;
+        taken.add(i);
+      } else if (RE_BARE_MAT.test(c)) {
+        if (map.MAT_UNIT < 0) map.MAT_UNIT = i;
+        else if (map.MAT_TOTAL < 0) map.MAT_TOTAL = i;
+        else continue;
+        taken.add(i);
+      }
     }
   }
 
-  const hasSplitPrice = map.MAT_UNIT >= 0 || map.FEE_UNIT >= 0;
+  // If NAME wasn't matched explicitly, infer it as the first unassigned non-empty header cell.
+  if (map.NAME < 0) {
+    const taken = used();
+    for (let i = 0; i < cells.length; i++) {
+      if (taken.has(i)) continue;
+      if (cells[i].length > 0 && !RE_PRICE_LIKE.test(cells[i])) { map.NAME = i; break; }
+    }
+  }
+
+  const hasSplitPrice =
+    map.MAT_UNIT >= 0 || map.FEE_UNIT >= 0 || map.MAT_TOTAL >= 0 || map.FEE_TOTAL >= 0;
   if (map.NAME < 0 || map.QUANTITY < 0 || map.UNIT < 0 || (!hasSplitPrice && map.UNIT_PRICE < 0)) {
     return null;
   }
-  // The combined columns only matter when there is no anyag/díj split.
-  if (hasSplitPrice) {
-    map.UNIT_PRICE = -1;
-    map.TOTAL = -1;
-  }
   return map;
+}
+
+/** True when the sheet uses the combined (anyag + díj together) single price layout. */
+function isCombinedLayout(col: ColumnMap): boolean {
+  return col.MAT_UNIT < 0 && col.FEE_UNIT < 0 && col.MAT_TOTAL < 0 && col.FEE_TOTAL < 0 && col.UNIT_PRICE >= 0;
 }
 
 const RE_SUBLABEL = /(anyag|d[ií]j|munkad[ií]j|egys[eé]g\s*[aá]r|egys[eé]gre|[oö]sszesen|[oö]sszeg)/;
@@ -271,6 +353,12 @@ function findHeader(data: unknown[][], maxScan = 30): { col: ColumnMap; lastHead
   return null;
 }
 
+/** A repeated header row inside the data area (printed on every page). Never contains numbers. */
+function isRepeatedHeaderRow(row: unknown[]): boolean {
+  if (row.some((c) => typeof c === "number" && c !== 0)) return false;
+  return detectColumnMap(row) !== null || isSubHeaderRow(row);
+}
+
 /** Sheets to skip (no budget items expected) */
 const SKIP_SHEET_PATTERNS = [
   /z[aá]rad[eé]k/i,
@@ -296,42 +384,73 @@ function cellText(val: unknown): string {
   return String(val).replace(/\s+/g, " ").trim();
 }
 
+// ---- Numbers ----
+
+/** Unit / currency words that may follow a number written as text ("12 500 Ft/db", "10 db"). */
+const RE_NUMBER_SUFFIX =
+  /^(ft\.?|huf|eur|€)?(\/?(db|m|m2|m3|m²|m³|fm|lm|klt|kg|t|l|ó|óra|pár|cs|kpl|készlet|egység|me))?$/i;
+
+interface NumericCell {
+  /** Parsed value; null when the cell is empty or unreadable. */
+  value: number | null;
+  /** True when the cell holds something that is not a readable number. */
+  invalid: boolean;
+  /** Original content, for error messages. */
+  raw: string;
+}
+
+const EMPTY_CELL: NumericCell = { value: null, invalid: false, raw: "" };
+
 /**
  * Parses a numeric cell. Accepts numbers and Hungarian/English formatted text:
- * "1 234,56", "1.234,56", "1,234.56", "12 500 Ft", "−3". Returns null when the
- * cell holds no number.
+ * "1 234,56", "1.234,56", "1,234.56", "12 500 Ft", "2 500 Ft/db", "12500,-",
+ * "−3". Anything else that is not empty is reported as invalid — never
+ * silently read as 0.
  */
-function parseNumber(val: unknown): number | null {
-  if (typeof val === "number") return Number.isFinite(val) ? val : null;
-  if (typeof val !== "string") return null;
-  let s = val
-    .replace(/[\s  ]/g, "")
-    .replace(/[−–]/g, "-")
-    .replace(/(ft|huf|eur|€|\/[a-z0-9]+)$/i, "");
-  if (!s || s === "-") return null;
-  const lastComma = s.lastIndexOf(",");
-  const lastDot = s.lastIndexOf(".");
+function readNumericCell(val: unknown): NumericCell {
+  if (val === null || val === undefined) return EMPTY_CELL;
+  if (typeof val === "number") {
+    return Number.isFinite(val)
+      ? { value: val, invalid: false, raw: String(val) }
+      : { value: null, invalid: true, raw: String(val) };
+  }
+  if (typeof val === "boolean") return { value: null, invalid: true, raw: String(val) };
+  const raw = String(val).trim();
+  if (raw === "" || /^[-–—]$/.test(raw)) return EMPTY_CELL;
+
+  let s = raw
+    .replace(/[\s   ]/g, "")
+    .replace(/[−–—]/g, "-")
+    .replace(/[,.]-$/, ""); // 12500,- / 12500.-
+  // Leading currency: "Ft 1 000", "€12,50"
+  s = s.replace(/^(ft\.?|huf|eur|€)/i, "");
+  const match = s.match(/^([+-]?[\d.,]*\d[\d.,]*)(.*)$/);
+  if (!match || !RE_NUMBER_SUFFIX.test(match[2])) return { value: null, invalid: true, raw };
+  let n = match[1];
+
+  const lastComma = n.lastIndexOf(",");
+  const lastDot = n.lastIndexOf(".");
   if (lastComma >= 0 && lastDot >= 0) {
     // The separator that comes last is the decimal one.
-    s = lastComma > lastDot ? s.replace(/\./g, "").replace(",", ".") : s.replace(/,/g, "");
+    n = lastComma > lastDot ? n.replace(/\./g, "").replace(",", ".") : n.replace(/,/g, "");
   } else if (lastComma >= 0) {
-    s = (s.match(/,/g)?.length ?? 0) > 1 ? s.replace(/,/g, "") : s.replace(",", ".");
-  } else if ((s.match(/\./g)?.length ?? 0) > 1) {
-    s = s.replace(/\./g, ""); // 1.234.567
+    n = (n.match(/,/g)?.length ?? 0) > 1 ? n.replace(/,/g, "") : n.replace(",", ".");
+  } else if ((n.match(/\./g)?.length ?? 0) > 1) {
+    n = n.replace(/\./g, ""); // 1.234.567
   }
-  const n = Number(s);
-  return Number.isFinite(n) ? n : null;
+  const value = Number(n);
+  return Number.isFinite(value) ? { value, invalid: false, raw } : { value: null, invalid: true, raw };
+}
+
+function parseNumber(val: unknown): number | null {
+  return readNumericCell(val).value;
 }
 
 function toNumber(val: unknown): number {
   return parseNumber(val) ?? 0;
 }
 
-/** Returns true if a cell contains an explicit numeric value (including an explicit 0). */
-function hasNumericValue(val: unknown): boolean {
-  return parseNumber(val) !== null;
-}
-
+/** Unit price columns — a category row has none of these filled (totals may hold a subtotal). */
 function priceColumns(col: ColumnMap): number[] {
   return [col.MAT_UNIT, col.FEE_UNIT, col.UNIT_PRICE].filter((c) => c >= 0);
 }
@@ -418,8 +537,9 @@ function isDataRow(row: unknown[], col: ColumnMap): boolean {
     return col.SSZ >= 0 || unit.length > 0;
   }
 
-  // Zero / missing quantity: keep the row when it clearly is an item (unit + identifier),
-  // so a quantity zeroed out in an offer shows up as a change instead of a missing item.
+  // Zero / missing / unreadable quantity: keep the row when it clearly is an item
+  // (unit + identifier), so a quantity zeroed out in an offer shows up as a change
+  // instead of a missing item — and an unreadable quantity is reported, not dropped.
   return unit.length > 0 && (itemNumber.length > 0 || parseNumber(sszText) !== null);
 }
 
@@ -434,6 +554,64 @@ function collectErrorCells(ws: XLSX.WorkSheet): Map<string, string> {
     errors.set(`${addr.r}:${addr.c}`, cell.w ?? "#HIBA");
   }
   return errors;
+}
+
+/** A sheet with no recognisable header but real tabular content (so it is not a cover / notes sheet). */
+function looksLikeDataSheet(data: unknown[][]): boolean {
+  let rows = 0;
+  for (const row of data) {
+    const filled = row.filter((c) => !isEmptyCell(c));
+    if (filled.length >= 3 && filled.some((c) => parseNumber(c) !== null)) rows++;
+    if (rows >= 3) return true;
+  }
+  return false;
+}
+
+// ---- Formatting for messages ----
+
+function fmtNum(n: number, maxFraction = 2): string {
+  return new Intl.NumberFormat("hu-HU", { maximumFractionDigits: maxFraction }).format(n);
+}
+function fmtFt(n: number): string {
+  return `${fmtNum(n)} Ft`;
+}
+
+/** Tolerance for "the Excel total disagrees with quantity × unit price" (display rounding in Excel). */
+const MISMATCH_TOLERANCE = 1;
+
+interface PriceComponent {
+  /** Short name for notes: "anyag" | "díj" | "ár". */
+  name: string;
+  /** "anyag egységár" | "díj egységár" | "egységár" */
+  unitLabel: string;
+  /** "anyag összeg" | "díj összeg" | "sorösszeg" */
+  totalLabel: string;
+  unitCol: number;
+  totalCol: number;
+}
+
+function capitalize(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+interface PriceResolution {
+  unitPrice: number;
+  /** Normalised line total that will be stored. */
+  total: number;
+  /** The Excel total (null when no total column / empty cell). */
+  excelTotal: number | null;
+  derived: boolean;
+  /** Stored line total minus the Excel's own value (rounding effect only). */
+  roundingDelta: number;
+}
+
+/** Per-sheet accumulator for issues that are reported once per sheet. */
+interface SheetStats {
+  derivedFromMissingColumn: Map<PriceComponent, { count: number; amount: number }>;
+  roundingDelta: number;
+  roundingRows: number;
+  /** Unmapped, price-like header columns that hold numbers: col → { count, sum } */
+  unmappedNumeric: Map<number, { count: number; sum: number }>;
 }
 
 export class HungarianBudgetStrategy implements ExcelParseStrategy {
@@ -471,27 +649,87 @@ export class HungarianBudgetStrategy implements ExcelParseStrategy {
 
       const data = XLSX.utils.sheet_to_json(ws, { header: 1, defval: "", blankrows: true }) as unknown[][];
       const header = data.length > 0 ? findHeader(data) : null;
-      // No recognizable header in this sheet — skip it
-      if (!header) {
-        skippedSheets.push(sheetName);
-        continue;
-      }
-
-      const { col, lastHeaderRow } = header;
-      const errorCells = collectErrorCells(ws);
       // sheet_to_json starts at the sheet's first used row / column
       const range = ws["!ref"] ? XLSX.utils.decode_range(ws["!ref"]) : null;
       const rowOffset = range?.s.r ?? 0;
       const colOffset = range?.s.c ?? 0;
 
-      if (col.UNIT_PRICE >= 0) {
+      // No recognizable header in this sheet — skip it, but never silently when it holds data.
+      if (!header) {
+        skippedSheets.push(sheetName);
+        if (looksLikeDataSheet(data)) {
+          readErrors.push({
+            sheet: sheetName,
+            row: 0,
+            message:
+              "A munkalapon nem található felismerhető tételfejléc (megnevezés, mennyiség, egység és ár oszlopok), " +
+              "pedig számokat tartalmazó sorok vannak rajta — a munkalap tartalma NEM került importálásra.",
+          });
+        }
+        continue;
+      }
+
+      const { col, lastHeaderRow } = header;
+      const headerRow = rowOffset + lastHeaderRow + 1;
+      const errorCells = collectErrorCells(ws);
+      const combined = isCombinedLayout(col);
+      const colName = (c: number) => XLSX.utils.encode_col(colOffset + c);
+      const headerLabel = (c: number) => col.headers[c] || `${colName(c)} oszlop`;
+
+      if (combined) {
         readErrors.push({
           sheet: sheetName,
-          row: rowOffset + lastHeaderRow + 1,
+          row: headerRow,
           message:
             "Egyösszegű egységár (anyag/díj bontás nélkül): az ár az anyag egységár mezőbe került",
         });
+      } else {
+        if (col.MAT_UNIT < 0 && col.MAT_TOTAL < 0) {
+          readErrors.push({
+            sheet: sheetName,
+            row: headerRow,
+            message:
+              "A fejlécben nem található anyag ár oszlop (anyag egységár / anyag összesen) — a munkalap tételeinek anyagára 0 Ft.",
+          });
+        }
+        if (col.FEE_UNIT < 0 && col.FEE_TOTAL < 0) {
+          readErrors.push({
+            sheet: sheetName,
+            row: headerRow,
+            message:
+              "A fejlécben nem található díj oszlop (díj / munkadíj egységár vagy összesen) — a munkalap tételeinek díja 0 Ft.",
+          });
+        }
       }
+
+      const components: { material: PriceComponent; fee: PriceComponent | null } = combined
+        ? {
+            material: { name: "ár", unitLabel: "egységár", totalLabel: "sorösszeg", unitCol: col.UNIT_PRICE, totalCol: col.TOTAL },
+            fee: null,
+          }
+        : {
+            material: { name: "anyag", unitLabel: "anyag egységár", totalLabel: "anyag összeg", unitCol: col.MAT_UNIT, totalCol: col.MAT_TOTAL },
+            fee: { name: "díj", unitLabel: "díj egységár", totalLabel: "díj összeg", unitCol: col.FEE_UNIT, totalCol: col.FEE_TOTAL },
+          };
+      // With an anyag/díj split the combined columns are cross-checks only.
+      const checkTotalCol = combined ? -1 : col.TOTAL;
+
+      // Price-like header columns that no role was assigned to.
+      const assigned = new Set<number>([
+        col.SSZ, col.ITEM_NUM ?? -1, col.NAME, col.QUANTITY, col.UNIT, col.MAT_UNIT, col.FEE_UNIT,
+        col.MAT_TOTAL, col.FEE_TOTAL, col.UNIT_PRICE, col.TOTAL,
+      ]);
+      const unmappedPriceCols = col.headers
+        .map((h, i) => ({ h: normHeader(h), i }))
+        .filter(({ h, i }) => h && !assigned.has(i) && RE_PRICE_LIKE.test(h))
+        .map(({ i }) => i);
+
+      const stats: SheetStats = {
+        derivedFromMissingColumn: new Map(),
+        roundingDelta: 0,
+        roundingRows: 0,
+        unmappedNumeric: new Map(),
+      };
 
       let currentSubCategory: string | null = null;
       let sheetItemCount = 0;
@@ -506,7 +744,7 @@ export class HungarianBudgetStrategy implements ExcelParseStrategy {
         const excelRow = rowOffset + rowIdx + 1;
 
         // Repeated header rows (e.g. on every printed page) and column numbering
-        if (detectColumnMap(row) || isSubHeaderRow(row) || isColumnNumberingRow(row)) continue;
+        if (isRepeatedHeaderRow(row) || isColumnNumberingRow(row)) continue;
 
         if (isSummaryRow(row, col)) continue;
 
@@ -518,55 +756,144 @@ export class HungarianBudgetStrategy implements ExcelParseStrategy {
 
         if (isDataRow(row, col)) {
           seqCounter++;
-          const quantity = toNumber(row[col.QUANTITY]);
-          const combined = col.UNIT_PRICE >= 0;
-          const matUnit = toNumber(row[combined ? col.UNIT_PRICE : col.MAT_UNIT]);
-          const feeUnit = combined ? 0 : toNumber(row[col.FEE_UNIT]);
-          const computedMatTotal = quantity * matUnit;
-          const computedFeeTotal = quantity * feeUnit;
+          const rowIssues = { read: [] as string[], formula: [] as string[] };
+          const priceNotes: string[] = [];
 
-          // Prefer the Excel-stored total when the cell explicitly contains a number
-          // (including an explicit 0 — e.g. "K"-marked rows manually zeroed out).
-          const matTotalCol = combined ? col.TOTAL : col.MAT_TOTAL;
-          const matTotalCell = matTotalCol >= 0 ? row[matTotalCol] : undefined;
-          const feeTotalCell = !combined && col.FEE_TOTAL >= 0 ? row[col.FEE_TOTAL] : undefined;
-          const matTotal = hasNumericValue(matTotalCell) ? toNumber(matTotalCell) : computedMatTotal;
-          const feeTotal = hasNumericValue(feeTotalCell) ? toNumber(feeTotalCell) : computedFeeTotal;
-
-          // Warn when the stored Excel total disagrees with the computed value
-          // AND the unit price is non-zero (zero-priced items legitimately have 0 totals).
-          if (hasNumericValue(matTotalCell) && matUnit !== 0 && Math.abs(computedMatTotal - matTotal) > 1) {
-            formulaErrors.push({
-              sheet: sheetName,
-              row: excelRow,
-              message: `${combined ? "Összeg" : "Anyag összeg"} eltérés: számított ${computedMatTotal} vs Excel ${matTotal} (Excel érték használva)`,
-              rawData: row.slice(0, 10),
-            });
+          const qtyCell = readNumericCell(row[col.QUANTITY]);
+          if (qtyCell.invalid) {
+            rowIssues.read.push(`Nem értelmezhető mennyiség: „${qtyCell.raw}” — 0 mennyiséggel importálva`);
+            priceNotes.push("nem értelmezhető mennyiség");
           }
-          if (hasNumericValue(feeTotalCell) && feeUnit !== 0 && Math.abs(computedFeeTotal - feeTotal) > 1) {
-            formulaErrors.push({
-              sheet: sheetName,
-              row: excelRow,
-              message: `Díj összeg eltérés: számított ${computedFeeTotal} vs Excel ${feeTotal} (Excel érték használva)`,
-              rawData: row.slice(0, 10),
-            });
+          const rawQuantity = qtyCell.value ?? 0;
+          const quantity = normalizeQuantity(rawQuantity);
+
+          const resolve = (comp: PriceComponent): PriceResolution => {
+            const unitCell = comp.unitCol >= 0 ? readNumericCell(row[comp.unitCol]) : EMPTY_CELL;
+            const totalCell = comp.totalCol >= 0 ? readNumericCell(row[comp.totalCol]) : EMPTY_CELL;
+            if (unitCell.invalid) {
+              rowIssues.read.push(`Nem értelmezhető ${comp.unitLabel}: „${unitCell.raw}”`);
+              priceNotes.push(`nem értelmezhető ${comp.unitLabel}`);
+            }
+            if (totalCell.invalid) {
+              rowIssues.read.push(`Nem értelmezhető ${comp.totalLabel}: „${totalCell.raw}”`);
+              priceNotes.push(`nem értelmezhető ${comp.totalLabel}`);
+            }
+
+            const rawUnit = unitCell.value ?? 0;
+            const excelTotal = totalCell.value;
+            let unit = rawUnit;
+            let derived = false;
+
+            if (rawUnit === 0 && excelTotal !== null && excelTotal !== 0) {
+              if (rawQuantity !== 0) {
+                unit = excelTotal / rawQuantity;
+                derived = true;
+              } else {
+                rowIssues.formula.push(
+                  `${capitalize(comp.totalLabel)} az Excelben ${fmtFt(excelTotal)}, de a mennyiség 0 — ${comp.unitLabel} nem számítható, ezért 0 Ft-tal került be`,
+                );
+                priceNotes.push(`${comp.name}: Excel összeg ${fmtFt(excelTotal)} mennyiség nélkül`);
+              }
+            }
+
+            const unitPrice = normalizeUnitPrice(unit);
+            const total = lineTotal(quantity, unitPrice);
+
+            if (derived) {
+              priceNotes.push(
+                `${comp.unitLabel} a sorösszegből számítva (${fmtFt(excelTotal!)} / ${fmtNum(rawQuantity, 4)} = ${fmtNum(unitPrice)} Ft)`,
+              );
+              if (comp.unitCol >= 0) {
+                rowIssues.formula.push(
+                  `${capitalize(comp.unitLabel)} üres vagy 0, ezért a(z) „${headerLabel(comp.totalCol)}” értékéből számoltuk: ` +
+                  `${fmtFt(excelTotal!)} / ${fmtNum(rawQuantity, 4)} = ${fmtNum(unitPrice)} Ft`,
+                );
+              } else {
+                const agg = stats.derivedFromMissingColumn.get(comp) ?? { count: 0, amount: 0 };
+                agg.count++;
+                agg.amount += total;
+                stats.derivedFromMissingColumn.set(comp, agg);
+              }
+              return { unitPrice, total, excelTotal, derived, roundingDelta: total - excelTotal! };
+            }
+
+            if (excelTotal !== null) {
+              const excelComputed = rawQuantity * rawUnit;
+              if (Math.abs(excelComputed - excelTotal) > MISMATCH_TOLERANCE) {
+                rowIssues.formula.push(
+                  `${capitalize(comp.totalLabel)} eltérés az Excelben: mennyiség × egységár = ${fmtFt(excelComputed)}, ` +
+                  `a(z) „${headerLabel(comp.totalCol)}” cellában ${fmtFt(excelTotal)}. Importált érték: ${fmtFt(total)} (mennyiség × egységár)`,
+                );
+                priceNotes.push(`${comp.name}: Excel összeg ${fmtFt(excelTotal)}, importált ${fmtFt(total)}`);
+              }
+            }
+            return { unitPrice, total, excelTotal, derived, roundingDelta: total - rawQuantity * rawUnit };
+          };
+
+          const material = resolve(components.material);
+          const fee = components.fee
+            ? resolve(components.fee)
+            : { unitPrice: 0, total: 0, excelTotal: null, derived: false, roundingDelta: 0 };
+
+          // Cross-check against the Excel's combined line total (anyag + díj), when present.
+          if (checkTotalCol >= 0) {
+            const lineCell = readNumericCell(row[checkTotalCol]);
+            const expected = lineCell.value;
+            if (expected !== null) {
+              const excelOwn = (material.excelTotal ?? material.total) + (fee.excelTotal ?? fee.total);
+              const imported = material.total + fee.total;
+              // Some layouts put the unit price sum (anyag + díj egységár) under "Összesen".
+              const isUnitPriceSum = Math.abs(material.unitPrice + fee.unitPrice - expected) <= MISMATCH_TOLERANCE;
+              if (
+                !isUnitPriceSum &&
+                Math.abs(imported - expected) > MISMATCH_TOLERANCE &&
+                Math.abs(excelOwn - expected) > MISMATCH_TOLERANCE
+              ) {
+                rowIssues.formula.push(
+                  `Sorösszeg eltérés: a(z) „${headerLabel(checkTotalCol)}” cellában ${fmtFt(expected)}, az importált anyag + díj összesen ${fmtFt(imported)}`,
+                );
+                priceNotes.push(`sorösszeg: Excel ${fmtFt(expected)}, importált ${fmtFt(imported)}`);
+              }
+            }
           }
 
-          // Formula errors in the quantity / price cells (read back as empty → 0)
+          // Rounding to the stored precision (reported once per sheet if it matters).
+          const roundingDelta = material.roundingDelta + fee.roundingDelta;
+          if (Math.abs(roundingDelta) >= 0.005) {
+            stats.roundingDelta += roundingDelta;
+            stats.roundingRows++;
+          }
+
+          // Numbers in price-like columns nobody imports.
+          for (const c of unmappedPriceCols) {
+            const v = readNumericCell(row[c]).value;
+            if (v === null || v === 0) continue;
+            const agg = stats.unmappedNumeric.get(c) ?? { count: 0, sum: 0 };
+            agg.count++;
+            agg.sum += v;
+            stats.unmappedNumeric.set(c, agg);
+          }
+
+          // Formula errors in the quantity / price cells (read back as empty)
           for (const [label, c] of [
             ["mennyiség", col.QUANTITY],
-            ["anyag egységár", combined ? col.UNIT_PRICE : col.MAT_UNIT],
-            ["díj egységár", combined ? -1 : col.FEE_UNIT],
+            [components.material.unitLabel, components.material.unitCol],
+            [components.material.totalLabel, components.material.totalCol],
+            ["díj egységár", components.fee?.unitCol ?? -1],
+            ["díj összeg", components.fee?.totalCol ?? -1],
           ] as const) {
             const err = c >= 0 ? errorCells.get(`${rowOffset + rowIdx}:${colOffset + c}`) : undefined;
             if (err) {
-              formulaErrors.push({
-                sheet: sheetName,
-                row: excelRow,
-                message: `Hibás képlet (${err}) a(z) ${label} cellában — 0 értékkel importálva`,
-                rawData: row.slice(0, 10),
-              });
+              rowIssues.formula.push(`Hibás képlet (${err}) a(z) ${label} cellában — üres értékként kezelve`);
+              priceNotes.push(`hibás képlet: ${label}`);
             }
+          }
+
+          for (const message of rowIssues.read) {
+            readErrors.push({ sheet: sheetName, row: excelRow, message, rawData: row.slice(0, 12) });
+          }
+          for (const message of rowIssues.formula) {
+            formulaErrors.push({ sheet: sheetName, row: excelRow, message, rawData: row.slice(0, 12) });
           }
 
           items.push({
@@ -575,10 +902,13 @@ export class HungarianBudgetStrategy implements ExcelParseStrategy {
             name: String(row[col.NAME] ?? "").trim(),
             quantity,
             unit: cellText(row[col.UNIT]),
-            materialUnitPrice: matUnit,
-            feeUnitPrice: feeUnit,
-            materialTotal: matTotal,
-            feeTotal: feeTotal,
+            materialUnitPrice: material.unitPrice,
+            feeUnitPrice: fee.unitPrice,
+            materialTotal: material.total,
+            feeTotal: fee.total,
+            excelMaterialTotal: material.excelTotal,
+            excelFeeTotal: fee.excelTotal,
+            priceNotes,
             mainCategory: sheetName,
             subCategory: currentSubCategory,
             sourceSheet: sheetName,
@@ -586,8 +916,8 @@ export class HungarianBudgetStrategy implements ExcelParseStrategy {
           });
 
           sheetItemCount++;
-          sheetMaterialTotal += matTotal;
-          sheetFeeTotal += feeTotal;
+          sheetMaterialTotal += material.total;
+          sheetFeeTotal += fee.total;
           continue;
         }
 
@@ -598,9 +928,40 @@ export class HungarianBudgetStrategy implements ExcelParseStrategy {
             sheet: sheetName,
             row: excelRow,
             message: "Nem felismerhető sor: nem tétel, nem kategória és nem összesítő sor — kihagyva",
-            rawData: row.slice(0, 10),
+            rawData: row.slice(0, 12),
           });
         }
+      }
+
+      // ---- Sheet-level reports ----
+      for (const [comp, agg] of stats.derivedFromMissingColumn) {
+        readErrors.push({
+          sheet: sheetName,
+          row: headerRow,
+          message:
+            `A(z) ${comp.unitLabel} oszlopa nem azonosítható a fejlécben, ezért a(z) ${comp.unitLabel}at ` +
+            `a(z) „${headerLabel(comp.totalCol)}” oszlopból számoltuk (összeg / mennyiség) — ` +
+            `${agg.count} tétel, összesen ${fmtFt(agg.amount)}. Ellenőrizd a fejlécet!`,
+        });
+      }
+      for (const [c, agg] of stats.unmappedNumeric) {
+        readErrors.push({
+          sheet: sheetName,
+          row: headerRow,
+          message:
+            `A(z) „${headerLabel(c)}” oszlop (${colName(c)}) ${agg.count} tételsorban számot tartalmaz ` +
+            `(összesen ${fmtNum(agg.sum)}), de nem azonosítható ár- vagy mennyiségoszlopként — ` +
+            `az értékei NEM kerültek importálásra.`,
+        });
+      }
+      if (Math.abs(stats.roundingDelta) >= MISMATCH_TOLERANCE) {
+        formulaErrors.push({
+          sheet: sheetName,
+          row: 0,
+          message:
+            `Kerekítés: a mennyiségeket ${QUANTITY_SCALE}, az egységárakat ${PRICE_SCALE} tizedesjegyre kerekítve tároljuk; ` +
+            `ez ${stats.roundingRows} tételnél összesen ${fmtFt(stats.roundingDelta)} eltérést okoz az Excel értékeihez képest.`,
+        });
       }
 
       if (sheetItemCount === 0) {
