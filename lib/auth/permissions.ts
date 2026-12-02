@@ -24,6 +24,7 @@ export const PERMISSIONS: Record<ErpRole, string[]> = {
     "ai-chat:*",
     "internet-search:use",
     "settlements:*",
+    "feedback:create",
   ],
   "erp-accountant": [
     "finance:*",
@@ -41,6 +42,7 @@ export const PERMISSIONS: Record<ErpRole, string[]> = {
     "ai-chat:*",
     "internet-search:use",
     "settlements:read",
+    "feedback:create",
   ],
   "erp-viewer": [
     "orders:read",
@@ -57,8 +59,15 @@ export const PERMISSIONS: Record<ErpRole, string[]> = {
     "agent-proposals:read",
     "ai-chat:*",
     "internet-search:use",
+    "feedback:create",
   ],
 };
+
+/*
+ * Feedback: every role may send feedback ("feedback:create") and see its own
+ * submissions. Reading everyone's feedback ("feedback:read") and changing its
+ * status ("feedback:manage") is admin-only (erp-admin has "*").
+ */
 
 export function hasPermission(roles: ErpRole[], permission: string): boolean {
   return roles.some((role) => {

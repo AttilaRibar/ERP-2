@@ -20,6 +20,7 @@ import type {
   ProposedAction,
 } from "@/types/ai-chat";
 import type { VersionImportIssues } from "@/types/import-issues";
+import type { FeedbackContext } from "@/types/feedback";
 
 // ============================================================
 // 1. PARTNERS (Partnerek)
@@ -672,5 +673,65 @@ export const agentProposalOperationsRelations = relations(agentProposalOperation
   proposal: one(agentProposals, {
     fields: [agentProposalOperations.proposalId],
     references: [agentProposals.id],
+  }),
+}));
+
+// ============================================================
+// FEEDBACK (Felhasználói visszajelzések – hibajelzés / fejlesztési javaslat)
+// ============================================================
+export const feedback = pgTable(
+  "feedback",
+  {
+    id: bigint("id", { mode: "number" }).primaryKey().generatedAlwaysAsIdentity(),
+    /** bug | improvement */
+    kind: text("kind").notNull(),
+    title: text("title").notNull(),
+    description: text("description").notNull(),
+    /** new | in_progress | resolved | rejected */
+    status: text("status").notNull().default("new"),
+    /** Supabase auth.users.id of the sender. */
+    userId: text("user_id").notNull(),
+    userEmail: text("user_email").notNull().default(""),
+    userName: text("user_name").notNull().default(""),
+    context: jsonb("context").$type<FeedbackContext | null>(),
+    adminNote: text("admin_note"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index("idx_feedback_status_created").on(t.status, t.createdAt.desc()),
+    index("idx_feedback_user_created").on(t.userId, t.createdAt.desc()),
+    check("feedback_kind_check", sql`${t.kind} IN ('bug', 'improvement')`),
+    check("feedback_status_check", sql`${t.status} IN ('new', 'in_progress', 'resolved', 'rejected')`),
+    check("feedback_title_check", sql`char_length(${t.title}) BETWEEN 1 AND 200`),
+    check("feedback_description_check", sql`char_length(${t.description}) BETWEEN 1 AND 10000`),
+  ],
+);
+
+export const feedbackAttachments = pgTable(
+  "feedback_attachments",
+  {
+    id: bigint("id", { mode: "number" }).primaryKey().generatedAlwaysAsIdentity(),
+    feedbackId: bigint("feedback_id", { mode: "number" })
+      .notNull()
+      .references(() => feedback.id, { onDelete: "cascade" }),
+    fileName: text("file_name").notNull(),
+    /** Supabase Storage key in the budget-files bucket (feedback/...). */
+    filePath: text("file_path").notNull(),
+    fileSize: bigint("file_size", { mode: "number" }).notNull().default(0),
+    contentType: text("content_type").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("idx_feedback_attachments_feedback_id").on(t.feedbackId)],
+);
+
+export const feedbackRelations = relations(feedback, ({ many }) => ({
+  attachments: many(feedbackAttachments),
+}));
+
+export const feedbackAttachmentsRelations = relations(feedbackAttachments, ({ one }) => ({
+  feedback: one(feedback, {
+    fields: [feedbackAttachments.feedbackId],
+    references: [feedback.id],
   }),
 }));
