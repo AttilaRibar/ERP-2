@@ -7,6 +7,7 @@
  */
 import type { ExcelParseResult } from "./excel-parser";
 import type { BudgetItemInput, SectionInput } from "@/lib/budget/types";
+import { normalizeQuantity, normalizeUnitPrice } from "@/lib/budget/money";
 
 export interface MappedBudgetData {
   sections: SectionInput[];
@@ -60,10 +61,12 @@ export function mapParsedDataToBudget(parsed: ExcelParseResult): MappedBudgetDat
       sequenceNo: ++itemSeq,
       itemNumber: item.itemNumber,
       name: item.name,
-      quantity: item.quantity,
+      // Already normalised by the parser; normalising again is a no-op that
+      // guarantees the payload carries exactly the stored precision.
+      quantity: normalizeQuantity(item.quantity),
       unit: item.unit,
-      materialUnitPrice: item.materialUnitPrice,
-      feeUnitPrice: item.feeUnitPrice,
+      materialUnitPrice: normalizeUnitPrice(item.materialUnitPrice),
+      feeUnitPrice: normalizeUnitPrice(item.feeUnitPrice),
       notes: "",
       sectionCode,
       alternativeOfItemCode: null,

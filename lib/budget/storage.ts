@@ -7,13 +7,23 @@
  */
 import { asc, eq, inArray, sql } from "drizzle-orm";
 import { db } from "@/lib/db";
-import { budgetItems, budgetSections } from "@/lib/db/schema";
+import { budgetItems, budgetSections, versions } from "@/lib/db/schema";
 import type {
   BudgetItemInput,
   ReconstructedItem,
   ReconstructedSection,
   SectionInput,
+  VersionType,
 } from "./types";
+import type { VersionImportIssues } from "@/types/import-issues";
+import {
+  PRICE_SCALE,
+  QUANTITY_SCALE,
+  checkStorableNumber,
+  toDecimalString,
+  totalsMatch,
+  type ItemTotals,
+} from "./money";
 
 type Db = typeof db;
 export type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -27,8 +37,9 @@ function chunk<T>(rows: T[], size = INSERT_CHUNK): T[][] {
   return out;
 }
 
-function finite(value: number): number {
-  return Number.isFinite(value) ? value : 0;
+function itemLabel(item: Pick<BudgetItemInput, "itemNumber" | "name">): string {
+  const text = [item.itemNumber, item.name].filter(Boolean).join(" ").trim();
+  return text.length > 80 ? `${text.slice(0, 77)}…` : text || "névtelen tétel";
 }
 
 // ---- Row mapping ----
@@ -124,6 +135,13 @@ export function validateVersionContent(
       return `Ismétlődő tételazonosító: ${item.itemNumber || item.name}`;
     }
     itemCodes.add(item.itemCode);
+    const numberError =
+      (checkStorableNumber(item.quantity, "quantity") && `mennyiség: ${checkStorableNumber(item.quantity, "quantity")}`) ||
+      (checkStorableNumber(item.materialUnitPrice, "unitPrice") && `anyag egységár: ${checkStorableNumber(item.materialUnitPrice, "unitPrice")}`) ||
+      (checkStorableNumber(item.feeUnitPrice, "unitPrice") && `díj egységár: ${checkStorableNumber(item.feeUnitPrice, "unitPrice")}`);
+    if (numberError) {
+      return `Hibás számérték a(z) „${itemLabel(item)}” tételnél (${numberError})`;
+    }
   }
   const sectionCodes = new Set<string>();
   for (const section of sections) {
@@ -165,16 +183,171 @@ export async function writeVersionContent(
         sequenceNo: item.sequenceNo,
         itemNumber: item.itemNumber ?? "",
         name: item.name ?? "",
-        quantity: String(finite(item.quantity)),
+        // toDecimalString throws on NaN / Infinity — a bad number is never stored as 0.
+        quantity: toDecimalString(item.quantity, QUANTITY_SCALE),
         unit: item.unit ?? "",
-        materialUnitPrice: String(finite(item.materialUnitPrice)),
-        feeUnitPrice: String(finite(item.feeUnitPrice)),
+        materialUnitPrice: toDecimalString(item.materialUnitPrice, PRICE_SCALE),
+        feeUnitPrice: toDecimalString(item.feeUnitPrice, PRICE_SCALE),
         notes: item.notes ?? "",
         sectionCode: item.sectionCode ?? null,
         alternativeOfItemCode: item.alternativeOfItemCode ?? null,
       })),
     );
   }
+}
+
+/**
+ * Reads the freshly written content back (inside the same transaction) and
+ * compares it field by field with what was meant to be written. Returns a
+ * list of human readable differences — empty when the stored content is
+ * exactly the intended one. The caller rolls the transaction back otherwise.
+ */
+export async function verifyVersionContent(
+  tx: Tx,
+  versionId: number,
+  items: BudgetItemInput[],
+  sections: SectionInput[],
+): Promise<string[]> {
+  const problems: string[] = [];
+  const [itemRows, sectionRows] = await Promise.all([
+    tx.select().from(budgetItems).where(eq(budgetItems.versionId, versionId)),
+    tx.select().from(budgetSections).where(eq(budgetSections.versionId, versionId)),
+  ]);
+
+  if (itemRows.length !== items.length) {
+    problems.push(`Tételszám eltérés: ${items.length} tétel helyett ${itemRows.length} került az adatbázisba`);
+  }
+  if (sectionRows.length !== sections.length) {
+    problems.push(`Fejezetszám eltérés: ${sections.length} fejezet helyett ${sectionRows.length} került az adatbázisba`);
+  }
+
+  const storedItems = new Map(itemRows.map((r) => [r.itemCode, r]));
+  for (const item of items) {
+    const row = storedItems.get(item.itemCode);
+    if (!row) {
+      problems.push(`Hiányzó tétel az adatbázisban: ${itemLabel(item)}`);
+      continue;
+    }
+    const diffs: string[] = [];
+    const expectQty = toDecimalString(item.quantity, QUANTITY_SCALE);
+    const expectMat = toDecimalString(item.materialUnitPrice, PRICE_SCALE);
+    const expectFee = toDecimalString(item.feeUnitPrice, PRICE_SCALE);
+    if (toDecimalString(Number(row.quantity), QUANTITY_SCALE) !== expectQty) diffs.push(`mennyiség ${row.quantity} ≠ ${expectQty}`);
+    if (toDecimalString(Number(row.materialUnitPrice), PRICE_SCALE) !== expectMat) diffs.push(`anyag egységár ${row.materialUnitPrice} ≠ ${expectMat}`);
+    if (toDecimalString(Number(row.feeUnitPrice), PRICE_SCALE) !== expectFee) diffs.push(`díj egységár ${row.feeUnitPrice} ≠ ${expectFee}`);
+    if (row.name !== (item.name ?? "")) diffs.push("megnevezés");
+    if (row.itemNumber !== (item.itemNumber ?? "")) diffs.push("tételszám");
+    if (row.unit !== (item.unit ?? "")) diffs.push("egység");
+    if (row.sequenceNo !== item.sequenceNo) diffs.push("sorrend");
+    if ((row.sectionCode ?? null) !== (item.sectionCode ?? null)) diffs.push("fejezet");
+    if ((row.alternativeOfItemCode ?? null) !== (item.alternativeOfItemCode ?? null)) diffs.push("alternatíva");
+    if (diffs.length > 0) problems.push(`${itemLabel(item)}: ${diffs.join(", ")}`);
+  }
+
+  const storedSections = new Map(sectionRows.map((r) => [r.sectionCode, r]));
+  for (const section of sections) {
+    const row = storedSections.get(section.sectionCode);
+    if (!row) {
+      problems.push(`Hiányzó fejezet az adatbázisban: ${section.name}`);
+      continue;
+    }
+    if (row.name !== section.name || (row.parentSectionCode ?? null) !== (section.parentSectionCode ?? null)) {
+      problems.push(`Eltérő fejezet az adatbázisban: ${section.name}`);
+    }
+  }
+  return problems;
+}
+
+/** Item totals of a stored version, computed by the database (exact numeric arithmetic). */
+export async function storedVersionTotals(tx: Tx, versionId: number): Promise<ItemTotals> {
+  const [sums] = await tx
+    .select({
+      itemCount: sql<number>`count(*)::int`,
+      materialTotal: sql<string>`coalesce(sum(${budgetItems.quantity} * ${budgetItems.materialUnitPrice}), 0)`,
+      feeTotal: sql<string>`coalesce(sum(${budgetItems.quantity} * ${budgetItems.feeUnitPrice}), 0)`,
+    })
+    .from(budgetItems)
+    .where(eq(budgetItems.versionId, versionId));
+  return {
+    itemCount: Number(sums.itemCount),
+    materialTotal: Number(sums.materialTotal),
+    feeTotal: Number(sums.feeTotal),
+  };
+}
+
+/** Thrown when stored content differs from what was meant to be stored. The transaction is rolled back. */
+export class ContentVerificationError extends Error {
+  constructor(message: string, readonly problems: string[] = []) {
+    super(message);
+    this.name = "ContentVerificationError";
+  }
+}
+
+function formatFt(n: number): string {
+  return `${new Intl.NumberFormat("hu-HU", { maximumFractionDigits: 2 }).format(n)} Ft`;
+}
+
+export function describeTotals(t: ItemTotals): string {
+  return `${t.itemCount} tétel, anyag ${formatFt(t.materialTotal)}, díj ${formatFt(t.feeTotal)}`;
+}
+
+export interface VerifiedVersionInput {
+  budgetId: number;
+  parentId: number | null;
+  versionName: string;
+  versionType: VersionType;
+  partnerId: number | null;
+  importIssues: VersionImportIssues | null;
+  items: BudgetItemInput[];
+  sections: SectionInput[];
+  /** The totals the user approved (import preview). */
+  expectedTotals: ItemTotals;
+}
+
+/**
+ * Creates a version with its full content in ONE transaction and proves that
+ * what is stored is exactly what was approved:
+ *   1. every item / section is read back and compared field by field,
+ *   2. the database's own totals must equal the approved totals.
+ * Any difference throws a {@link ContentVerificationError} and rolls the whole
+ * import back — a version with wrong numbers is never left behind.
+ */
+export async function insertVerifiedVersion(
+  input: VerifiedVersionInput,
+): Promise<{ versionId: number; storedTotals: ItemTotals }> {
+  return db.transaction(async (tx) => {
+    const [created] = await tx
+      .insert(versions)
+      .values({
+        budgetId: input.budgetId,
+        parentId: input.parentId,
+        versionName: input.versionName,
+        versionType: input.versionType,
+        partnerId: input.partnerId,
+        importIssues: input.importIssues,
+      })
+      .returning({ id: versions.id });
+    await writeVersionContent(tx, created.id, input.items, input.sections);
+
+    const problems = await verifyVersionContent(tx, created.id, input.items, input.sections);
+    if (problems.length > 0) {
+      const shown = problems.slice(0, 5).join("; ");
+      const more = problems.length > 5 ? ` (és további ${problems.length - 5} eltérés)` : "";
+      throw new ContentVerificationError(
+        `Az adatbázisba írt tartalom eltér az importálandótól, ezért az importot visszavontuk: ${shown}${more}`,
+        problems,
+      );
+    }
+
+    const storedTotals = await storedVersionTotals(tx, created.id);
+    if (!totalsMatch(storedTotals, input.expectedTotals)) {
+      throw new ContentVerificationError(
+        `Az adatbázisban tárolt összesítés eltér az előnézettől (előnézet: ${describeTotals(input.expectedTotals)}; ` +
+        `tárolt: ${describeTotals(storedTotals)}), ezért az importot visszavontuk.`,
+      );
+    }
+    return { versionId: created.id, storedTotals };
+  });
 }
 
 /** Copies the full content of one version into another (server-side, single statement each). */
