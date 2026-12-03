@@ -85,7 +85,10 @@ export interface VersionInfo {
   importIssues: VersionImportIssues | null;
   notes: string | null;
   createdAt: Date | null;
+  /** Other versions were derived from this one. Informational only: it never blocks editing or overwriting. */
   hasChildren: boolean;
+  /** Number of versions derived directly from this one. */
+  childCount: number;
   /** Number of original import-source files stored against this version (for restore). */
   sourceFileCount: number;
   /** Item count (alternatives excluded). */
@@ -134,7 +137,7 @@ async function selectVersionInfos(where: SQL): Promise<VersionInfo[]> {
       importIssues: versions.importIssues,
       notes: versions.notes,
       createdAt: versions.createdAt,
-      hasChildren: sql<boolean>`EXISTS (SELECT 1 FROM versions c WHERE c.parent_id = ${versions.id})`,
+      childCount: sql<number>`(SELECT COUNT(*)::int FROM versions c WHERE c.parent_id = ${versions.id})`,
       sourceFileCount: sql<number>`(
         SELECT COUNT(*)::int FROM version_files vf
         WHERE vf.version_id = ${versions.id} AND vf.kind = 'import_source'
@@ -159,7 +162,8 @@ async function selectVersionInfos(where: SQL): Promise<VersionInfo[]> {
     versionType: (r.versionType ?? "offer") as VersionType,
     importIssues: (r.importIssues as VersionImportIssues | null) ?? null,
     notes: r.notes ?? null,
-    hasChildren: Boolean(r.hasChildren),
+    childCount: Number(r.childCount ?? 0),
+    hasChildren: Number(r.childCount ?? 0) > 0,
     sourceFileCount: Number(r.sourceFileCount ?? 0),
     itemCount: Number(r.itemCount ?? 0),
     grandTotal: Number(r.grandTotal ?? 0),
@@ -415,7 +419,13 @@ export async function deleteVersionAction(
   return { success: true };
 }
 
-/** Replaces the full content of an existing version. */
+/**
+ * Replaces the full content of an existing version.
+ *
+ * Allowed even when other versions were derived from this one: every version
+ * stores its complete content, so the children keep theirs unchanged. The UI
+ * asks the user to confirm every overwrite before calling this.
+ */
 export async function saveItemsToVersion(
   versionId: number,
   newItems: BudgetItemInput[],

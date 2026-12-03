@@ -14,10 +14,15 @@ import { budgetItems, budgets, projects, versions } from "@/lib/db/schema";
 import { parseExcelBuffer } from "@/lib/import/excel-parser";
 import { mapParsedDataToBudget } from "@/lib/import/budget-mapper";
 import { computeItemTotals } from "@/lib/budget/money";
+import { alignWithParent } from "@/lib/budget/item-matcher";
+import { compareVersionContents } from "@/lib/budget/compare";
 import {
   ContentVerificationError,
+  copyVersionContent,
   insertVerifiedVersion,
   loadVersionItems,
+  loadVersionSections,
+  overwriteVerifiedVersion,
   verifyVersionContent,
   writeVersionContent,
 } from "@/lib/budget/storage";
@@ -164,6 +169,97 @@ async function main() {
       });
       assert.equal(storedTotals.itemCount, 5000);
       console.log(`       (5000 tétel írása + ellenőrzése: ${Date.now() - started} ms)`);
+    });
+
+    await test("overwrite: a parent with a child is replaced, the child keeps its own content", async () => {
+      const header = ["Ssz.", "Tételszám", "Tétel szövege", "Menny.", "Egység", "Anyag egységár", "Díj egységár"];
+      const original = mapParsedDataToBudget(parseExcelBuffer(workbook([
+        header,
+        [1, "A-1", "Optikai füstérzékelő", 10, "db", 12000, 3000],
+        [2, "A-2", "Kézi jelzésadó", 4, "db", 8000, 2500],
+      ])));
+      const { versionId: parentId } = await insertVerifiedVersion({
+        ...base, versionName: "szülő", items: original.items, sections: original.sections,
+        expectedTotals: computeItemTotals(original.items),
+      });
+      const [child] = await db
+        .insert(versions)
+        .values({ budgetId: budget.id, parentId, versionName: "gyerek", versionType: "offer" })
+        .returning({ id: versions.id });
+      await db.transaction((tx) => copyVersionContent(tx, parentId, child.id));
+      const childBefore = await loadVersionItems(child.id);
+      const versionsBefore = await countVersions();
+
+      // Restored file: A-1 quantity changed, A-2 removed, A-3 new.
+      const restored = mapParsedDataToBudget(parseExcelBuffer(workbook([
+        header,
+        [1, "A-1", "Optikai füstérzékelő", 12, "db", 12000, 3000],
+        [2, "A-3", "Hangjelző", 2, "db", 15000, 4000],
+      ])));
+      const aligned = alignWithParent(restored, {
+        items: await loadVersionItems(parentId),
+        sections: await loadVersionSections(parentId),
+      });
+      assert.equal(aligned.summary.matchedItems, 1);
+      const issues = { readErrors: [], formulaErrors: [], contentErrors: [] };
+      const expectedTotals = computeItemTotals(aligned.items);
+      const { storedTotals } = await overwriteVerifiedVersion({
+        versionId: parentId, importIssues: issues, items: aligned.items, sections: aligned.sections, expectedTotals,
+      });
+      assert.equal(storedTotals.itemCount, 2);
+      assert.equal(storedTotals.materialTotal, 12 * 12000 + 2 * 15000);
+
+      const [parentRow] = await db.select().from(versions).where(eq(versions.id, parentId));
+      assert.equal(parentRow.versionName, "szülő", "name kept");
+      assert.equal(parentRow.parentId, null, "lineage kept");
+      assert.deepEqual(parentRow.importIssues, issues, "import issues replaced");
+      assert.equal(await countVersions(), versionsBefore, "no version created by the overwrite");
+
+      const childAfter = await loadVersionItems(child.id);
+      assert.deepEqual(childAfter, childBefore, "child content untouched");
+
+      // Item codes survived the overwrite, so the child still pairs up with its parent.
+      const parentAfter = await loadVersionItems(parentId);
+      const cmp = compareVersionContents(
+        { versionType: "offer", notes: null, items: parentAfter, sections: await loadVersionSections(parentId) },
+        { versionType: "offer", notes: null, items: childAfter, sections: await loadVersionSections(child.id) },
+      );
+      const byNumber = new Map(cmp.items.map((i) => [(i.itemA ?? i.itemB)!.itemNumber, i]));
+      assert.equal(byNumber.get("A-1")?.status, "changed", "A-1 paired with the child's A-1");
+      assert.deepEqual(byNumber.get("A-1")?.changedFields, ["quantity"]);
+      assert.equal(byNumber.get("A-2")?.status, "added", "A-2 only in the child");
+      assert.equal(byNumber.get("A-3")?.status, "removed", "A-3 only in the overwritten parent");
+    });
+
+    await test("overwrite: tampered totals roll back, the old content stays", async () => {
+      const header = ["Ssz.", "Tételszám", "Tétel szövege", "Menny.", "Egység", "Anyag egységár", "Díj egységár"];
+      const original = mapParsedDataToBudget(parseExcelBuffer(workbook([header, [1, "B-1", "Tétel", 2, "db", 100, 50]])));
+      const { versionId } = await insertVerifiedVersion({
+        ...base, versionName: "felülírandó", items: original.items, sections: original.sections,
+        expectedTotals: computeItemTotals(original.items),
+      });
+      const before = await loadVersionItems(versionId);
+
+      const incoming = mapParsedDataToBudget(parseExcelBuffer(workbook([header, [1, "B-1", "Tétel", 3, "db", 100, 50]])));
+      const wrong = { ...computeItemTotals(incoming.items) };
+      wrong.materialTotal += 1;
+      await assert.rejects(
+        overwriteVerifiedVersion({
+          versionId, importIssues: null, items: incoming.items, sections: incoming.sections, expectedTotals: wrong,
+        }),
+        (err: unknown) => err instanceof ContentVerificationError,
+      );
+      assert.deepEqual(await loadVersionItems(versionId), before, "old content intact");
+    });
+
+    await test("overwrite: unknown version is refused", async () => {
+      await assert.rejects(
+        overwriteVerifiedVersion({
+          versionId: 2_000_000_000, importIssues: null, items: [], sections: [],
+          expectedTotals: { itemCount: 0, materialTotal: 0, feeTotal: 0 },
+        }),
+        /nem található/,
+      );
     });
   } finally {
     await db.delete(projects).where(eq(projects.id, project.id));

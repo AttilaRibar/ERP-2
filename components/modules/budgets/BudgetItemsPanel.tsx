@@ -1,6 +1,6 @@
 ﻿"use client";
 
-import { useState, useEffect, useMemo, useCallback } from "react";
+import { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import {
   ArrowLeft,
   Search,
@@ -50,6 +50,7 @@ import {
   type VersionType,
 } from "@/server/actions/versions";
 import { ImportIssuesIndicator } from "./ImportIssuesIndicator";
+import { VERSION_CONTENT_CHANGED_EVENT, type VersionContentChangedDetail } from "@/lib/budget/events";
 
 interface BudgetItemsPanelProps {
   versionId: number;
@@ -344,6 +345,10 @@ export function BudgetItemsPanel({
   const [expandedAlts, setExpandedAlts] = useState<Set<string>>(new Set());
   const [hoveredAltBadge, setHoveredAltBadge] = useState<string | null>(null);
   const [versionNotes, setVersionNotes] = useState<string | null>(null);
+  /** Number of versions derived from this one (for the overwrite confirmation). */
+  const [childVersionCount, setChildVersionCount] = useState(0);
+  /** The version was overwritten elsewhere while this editor held unsaved edits. */
+  const [overwrittenElsewhere, setOverwrittenElsewhere] = useState(false);
   const [versionImportIssues, setVersionImportIssues] = useState<VersionInfo["importIssues"]>(null);
   const [selMatItems, setSelMatItems] = useState<Set<string>>(new Set());
   const [selFeeItems, setSelFeeItems] = useState<Set<string>>(new Set());
@@ -371,11 +376,13 @@ export function BudgetItemsPanel({
     ]);
     const currentVersion = versionsList.find((v) => v.id === versionId);
     setVersionNotes(currentVersion?.notes ?? null);
+    setChildVersionCount(currentVersion?.childCount ?? 0);
     setVersionImportIssues(currentVersion?.importIssues ?? null);
     setOriginalItems(items);
     setWorkingItems(items);
     setOriginalSections(sections);
     setWorkingSections(sections);
+    setOverwrittenElsewhere(false);
     // Collapse all sections by default
     setCollapsedSections(new Set(sections.map((s) => s.sectionCode)));
     setLoading(false);
@@ -396,6 +403,23 @@ export function BudgetItemsPanel({
       JSON.stringify(workingSections.map(comparableSection));
     return !itemsMatch || !sectionsMatch;
   }, [originalItems, workingItems, originalSections, workingSections]);
+
+  // The version's content can be replaced outside this editor (restore from
+  // source files). Reload right away, or warn if there are unsaved edits.
+  const isDirtyRef = useRef(isDirty);
+  useEffect(() => {
+    isDirtyRef.current = isDirty;
+  }, [isDirty]);
+  useEffect(() => {
+    const onChanged = (event: Event) => {
+      const detail = (event as CustomEvent<VersionContentChangedDetail>).detail;
+      if (detail?.versionId !== versionId) return;
+      if (isDirtyRef.current) setOverwrittenElsewhere(true);
+      else void loadItems();
+    };
+    window.addEventListener(VERSION_CONTENT_CHANGED_EVENT, onChanged);
+    return () => window.removeEventListener(VERSION_CONTENT_CHANGED_EVENT, onChanged);
+  }, [versionId, loadItems]);
 
   const altsMap = useMemo(() => buildAltsMap(workingItems), [workingItems]);
 
@@ -787,12 +811,29 @@ export function BudgetItemsPanel({
     }));
 
   const handleDiscard = () => {
+    if (overwrittenElsewhere) {
+      // The loaded original is outdated — discard means: load the new content.
+      setEditingCode(null);
+      void loadItems();
+      return;
+    }
     setWorkingItems([...originalItems]);
     setWorkingSections([...originalSections]);
     setEditingCode(null);
   };
 
   const handleSaveToCurrent = async () => {
+    const lines = [
+      `Biztosan felülírja a(z) „${versionName}” verzió tartalmát a módosításokkal?`,
+      "",
+      "A felülírás nem vonható vissza. Ha a jelenlegi állapotot is meg szeretné tartani, válassza a „Mentés új verzióként” lehetőséget.",
+    ];
+    if (childVersionCount > 0) {
+      lines.push(
+        `A belőle készült ${childVersionCount} verzió tartalma nem változik, mert minden verzió a saját teljes tétellistáját tárolja.`,
+      );
+    }
+    if (!confirm(lines.join("\n"))) return;
     setSaving(true);
     const result = await saveItemsToVersion(versionId, toInputItems(), toInputSections());
     setSaving(false);
@@ -1179,6 +1220,11 @@ export function BudgetItemsPanel({
       {isDirty && (
         <div className="flex items-center gap-2 px-4 py-2 bg-blue-50 border-b border-blue-200 shrink-0">
           <span className="text-xs text-blue-700 font-medium">Mentetlen módosítások</span>
+          {overwrittenElsewhere && (
+            <span className="text-xs text-amber-700">
+              — a verziót közben fájlból felülírták, a módosítások a korábbi tartalomra épülnek. Az elvetés betölti az új tartalmat.
+            </span>
+          )}
           <div className="flex-1" />
           <button
             onClick={handleDiscard}

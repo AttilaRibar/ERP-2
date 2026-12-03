@@ -103,6 +103,15 @@ keeps the same `item_code` across versions — the import recognises rows of the
 parent version (tételszám, megnevezés, fejezet) in `lib/budget/item-matcher.ts`,
 and the comparison engine (`lib/budget/compare.ts`) pairs items by that code.
 
+Because nothing is inherited, any version can be overwritten — also one that
+other versions were derived from; their content does not change. Overwrites
+(saving edits into the current version, or restoring a version from its stored
+source files with "A jelenlegi verzió felülírása") always ask the user to
+confirm first. A restore that overwrites recognises the files' rows against the
+version's previous content, so item codes — and comparisons with its children —
+are kept. The parent version of an import is optional; without one, every row
+gets a new item code.
+
 Typical flow: szerződött (`contracted`) → árazatlan kiírás (`unpriced`, child of
 the contracted one) → alvállalkozói ajánlatok (`offer`, imported with the
 unpriced version as parent). Offer vs. unpriced shows quantity / text changes,
