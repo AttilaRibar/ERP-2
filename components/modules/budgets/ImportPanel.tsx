@@ -24,6 +24,7 @@ import {
   MinusSquare,
   Pencil,
   FolderKanban,
+  RotateCcw,
 } from "lucide-react";
 import { parseExcelBuffer, type ExcelParseResult, type ParseIssue, type ParsedBudgetItem } from "@/lib/import/excel-parser";
 import { mapParsedDataToBudget, type MappedBudgetData } from "@/lib/import/budget-mapper";
@@ -31,12 +32,14 @@ import { importVersionWithItems } from "@/server/actions/import";
 import type { MatchSummary } from "@/lib/budget/item-matcher";
 import {
   uploadImportedVersionFiles,
+  replaceImportedVersionFiles,
   getVersionFiles,
   getVersionFileDownloadUrlById,
 } from "@/server/actions/version-files";
 import { getBudgets, getBudgetById } from "@/server/actions/budgets";
 import { getProjectsForSelect } from "@/server/actions/projects";
 import {
+  getVersionInfo,
   getVersionsByBudgetId,
   getPartnersForVersionSelect,
   type VersionInfo,
@@ -44,12 +47,34 @@ import {
 } from "@/server/actions/versions";
 import type { VersionImportIssue, VersionImportIssues } from "@/types/import-issues";
 import { computeItemTotals, totalsMatch, type ItemTotals } from "@/lib/budget/money";
+import { notifyVersionContentChanged } from "@/lib/budget/events";
 
 function fmt(n: number): string {
   return new Intl.NumberFormat("hu-HU", { maximumFractionDigits: 0 }).format(n);
 }
 
+/** Text of the confirmation every overwrite of an existing version must pass. */
+function buildOverwriteConfirmMessage(target: VersionInfo, incoming: ItemTotals): string {
+  const lines = [
+    `Biztosan felülírod a(z) „${target.versionName}” verzió teljes tartalmát?`,
+    "",
+    `Jelenlegi tartalom: ${target.itemCount} tétel, ${fmt(target.grandTotal)} Ft`,
+    `Új tartalom a fájlokból: ${incoming.itemCount} tétel, ${fmt(incoming.materialTotal + incoming.feeTotal)} Ft`,
+    "",
+    "A felülírás nem vonható vissza.",
+  ];
+  if (target.childCount > 0) {
+    lines.push(
+      `A belőle készült ${target.childCount} verzió tartalma nem változik, mert minden verzió a saját teljes tétellistáját tárolja.`,
+    );
+  }
+  return lines.join("\n");
+}
+
 type ImportStep = "target" | "upload" | "preview" | "importing" | "done" | "error";
+
+/** "new": the import creates a new version; "overwrite": it replaces the content of the restored version. */
+type ImportMode = "new" | "overwrite";
 
 type ProjectOption = Awaited<ReturnType<typeof getProjectsForSelect>>[number];
 type BudgetOption = Awaited<ReturnType<typeof getBudgets>>[number];
@@ -62,6 +87,11 @@ interface LoadedFile {
   fileName: string;
   /** Raw uploaded file — kept so the original can be saved to the version for later restore */
   file: File;
+  /**
+   * Set when the file was loaded from a version's stored import sources
+   * (restore). On an overwrite of that same version it is kept, not re-uploaded.
+   */
+  stored?: { fileId: number; versionId: number };
   /** Optional override: rename the top-level sections under a single root section */
   rootSectionName: string;
   parseResult: ExcelParseResult;
@@ -469,11 +499,17 @@ export function ImportPanel({ budgetId, onClose, onImported, restoreVersionId, r
   const [versionType, setVersionType] = useState<VersionType>("offer");
   const [parentId, setParentId] = useState<number | null>(null);
   const [partnerId, setPartnerId] = useState<number | null>(null);
+  const [importMode, setImportMode] = useState<ImportMode>("new");
+  /** The version being restored from its source files (restore mode only). */
+  const [restoreVersionInfo, setRestoreVersionInfo] = useState<VersionInfo | null>(null);
+  const initialProjectIdRef = useRef<number | null>(null);
 
   // Import state
   const [importError, setImportError] = useState<string | null>(null);
   const [importedVersion, setImportedVersion] = useState<VersionInfo | null>(null);
   const [matchSummary, setMatchSummary] = useState<MatchSummary | null>(null);
+  /** The finished import replaced an existing version's content (no new version was created). */
+  const [importOverwrote, setImportOverwrote] = useState(false);
   /** The payload that was actually submitted (snapshot of `importPayload` at import time). */
   const [submittedPayload, setSubmittedPayload] = useState<ImportPayload | null>(null);
   const [storedTotals, setStoredTotals] = useState<ItemTotals | null>(null);
@@ -502,6 +538,13 @@ export function ImportPanel({ budgetId, onClose, onImported, restoreVersionId, r
     [existingVersions, parentId],
   );
 
+  /** The version an overwrite would replace: freshest data from the list, else the one loaded for restore. */
+  const overwriteTarget = useMemo(
+    () => (restoreVersionId ? existingVersions.find((v) => v.id === restoreVersionId) ?? restoreVersionInfo : null),
+    [existingVersions, restoreVersionId, restoreVersionInfo],
+  );
+  const isOverwrite = importMode === "overwrite" && overwriteTarget !== null;
+
   useEffect(() => {
     let active = true;
 
@@ -521,6 +564,7 @@ export function ImportPanel({ budgetId, onClose, onImported, restoreVersionId, r
         setPartners(partnerRows);
 
         const initialProjectId = currentBudget?.projectId ?? projectRows[0]?.id ?? null;
+        initialProjectIdRef.current = currentBudget?.projectId ?? null;
         setSelectedProjectId(initialProjectId);
 
         if (initialProjectId) {
@@ -588,12 +632,9 @@ export function ImportPanel({ budgetId, onClose, onImported, restoreVersionId, r
         const versions = await getVersionsByBudgetId(budgetIdForVersions);
         if (!active) return;
         setExistingVersions(versions);
+        // The parent is optional: drop it when it does not belong to the selected budget.
         setParentId((current) => (
-          current && versions.some((version) => version.id === current)
-            ? current
-            : versions.length === 0
-              ? null
-              : current
+          current && versions.some((version) => version.id === current) ? current : null
         ));
       } catch (err) {
         if (!active) return;
@@ -609,10 +650,14 @@ export function ImportPanel({ budgetId, onClose, onImported, restoreVersionId, r
     };
   }, [selectedBudgetId]);
 
-  const addFiles = useCallback(async (files: File[]) => {
+  const addFiles = useCallback(async (
+    files: File[],
+    /** Per-file origin, aligned by index with `files` (restore only). */
+    storedOrigins?: Array<LoadedFile["stored"]>,
+  ) => {
     setParseError(null);
     const newLoaded: LoadedFile[] = [];
-    for (const file of files) {
+    for (const [index, file] of files.entries()) {
       if (!file.name.endsWith(".xls") && !file.name.endsWith(".xlsx")) {
         setParseError(`"${file.name}" nem Excel fájl (.xls / .xlsx szükséges).`);
         continue;
@@ -628,6 +673,7 @@ export function ImportPanel({ budgetId, onClose, onImported, restoreVersionId, r
           id: crypto.randomUUID(),
           fileName: file.name,
           file,
+          stored: storedOrigins?.[index],
           rootSectionName: "",
           parseResult: result,
         });
@@ -755,8 +801,26 @@ export function ImportPanel({ budgetId, onClose, onImported, restoreVersionId, r
 
   // ---- Navigation ----
 
+  const handleImportModeChange = useCallback((mode: ImportMode) => {
+    setTargetError(null);
+    setImportMode(mode);
+    if (mode === "overwrite") {
+      // An overwrite always targets the restored version's own budget.
+      if (initialProjectIdRef.current !== null) setSelectedProjectId(initialProjectIdRef.current);
+      setSelectedBudgetId(budgetId);
+    }
+  }, [budgetId]);
+
   const handleTargetContinue = useCallback(() => {
     setTargetError(null);
+    if (importMode === "overwrite") {
+      if (!overwriteTarget || selectedBudgetId !== overwriteTarget.budgetId) {
+        setTargetError("A felülírandó verzió nem érhető el — válaszd az új verzióként történő mentést");
+        return;
+      }
+      setStep(loadedFiles.length > 0 ? "preview" : "upload");
+      return;
+    }
     if (!selectedProjectId) {
       setTargetError("Projekt kiválasztása kötelező");
       return;
@@ -769,15 +833,13 @@ export function ImportPanel({ budgetId, onClose, onImported, restoreVersionId, r
       setTargetError("A verzió neve kötelező");
       return;
     }
-    if (existingVersions.length > 0 && !parentId) {
-      setTargetError("Meglévő költségvetésnél szülő verzió kiválasztása kötelező");
-      return;
-    }
     setStep(loadedFiles.length > 0 ? "preview" : "upload");
-  }, [existingVersions.length, loadedFiles.length, parentId, selectedBudgetId, selectedProjectId, versionName]);
+  }, [importMode, loadedFiles.length, overwriteTarget, selectedBudgetId, selectedProjectId, versionName]);
 
   const startImport = useCallback(async (payload: ImportPayload) => {
-    if (!selectedBudgetId || !versionName.trim()) return;
+    const overwriteVersionId = isOverwrite ? overwriteTarget?.id ?? null : null;
+    if (!selectedBudgetId) return;
+    if (!overwriteVersionId && !versionName.trim()) return;
 
     setStep("importing");
     setImportError(null);
@@ -787,7 +849,8 @@ export function ImportPanel({ budgetId, onClose, onImported, restoreVersionId, r
     try {
       const result = await importVersionWithItems({
         budgetId: selectedBudgetId,
-        parentId,
+        parentId: overwriteVersionId ? null : parentId,
+        overwriteVersionId,
         versionName: versionName.trim(),
         versionType,
         partnerId,
@@ -808,9 +871,36 @@ export function ImportPanel({ budgetId, onClose, onImported, restoreVersionId, r
           return;
         }
         setStoredTotals(result.storedTotals);
+        // An editor tab of the overwritten version may be open in the background.
+        if (result.overwritten) notifyVersionContentChanged(result.data.id);
         // Auto-save the original uploaded files to the version so the full
         // (unfiltered) state can be restored later, even if items were filtered out.
-        if (loadedFiles.length > 0) {
+        if (result.overwritten && loadedFiles.length > 0) {
+          // Overwrite: the version's stored sources must match its new content.
+          // Files restored from this very version are kept, new ones uploaded, removed ones deleted.
+          const versionId = result.data.id;
+          const keepIds = loadedFiles
+            .filter((f) => f.stored?.versionId === versionId)
+            .map((f) => f.stored!.fileId);
+          try {
+            const formData = new FormData();
+            for (const f of loadedFiles) {
+              if (f.stored?.versionId !== versionId) formData.append("files", f.file, f.fileName);
+            }
+            const replaceResult = await replaceImportedVersionFiles(versionId, keepIds, formData);
+            if (replaceResult.error) {
+              setFileSaveWarning(
+                `${replaceResult.error}. A fájlból visszaállítás ezért nem feltétlenül a most mentett tartalmat adja vissza.`,
+              );
+            }
+          } catch (saveErr) {
+            setFileSaveWarning(
+              `A forrásfájlok frissítése nem sikerült${
+                saveErr instanceof Error ? `: ${saveErr.message}` : ""
+              } — a verziónál a korábbi forrásfájlok maradtak.`,
+            );
+          }
+        } else if (loadedFiles.length > 0) {
           try {
             const formData = new FormData();
             for (const f of loadedFiles) {
@@ -834,6 +924,7 @@ export function ImportPanel({ budgetId, onClose, onImported, restoreVersionId, r
           }
         }
         setImportedVersion(result.data);
+        setImportOverwrote(Boolean(result.overwritten));
         setMatchSummary(result.matchSummary ?? null);
         setStep("done");
       } else {
@@ -844,7 +935,7 @@ export function ImportPanel({ budgetId, onClose, onImported, restoreVersionId, r
       setImportError(err instanceof Error ? err.message : "Ismeretlen hiba");
       setStep("error");
     }
-  }, [loadedFiles, parentId, partnerId, selectedBudgetId, versionName, versionType]);
+  }, [isOverwrite, loadedFiles, overwriteTarget, parentId, partnerId, selectedBudgetId, versionName, versionType]);
 
   // The single source of truth for both the preview and the import.
   const payloadState = useMemo((): { payload: ImportPayload | null; error: string | null } => {
@@ -860,9 +951,12 @@ export function ImportPanel({ budgetId, onClose, onImported, restoreVersionId, r
   // Import exactly the payload the preview is showing.
   const handlePreviewContinue = useCallback(async () => {
     if (!importPayload) return;
+    if (isOverwrite && overwriteTarget && !window.confirm(buildOverwriteConfirmMessage(overwriteTarget, importPayload.totals))) {
+      return;
+    }
     setSubmittedPayload(importPayload);
     await startImport(importPayload);
-  }, [importPayload, startImport]);
+  }, [importPayload, isOverwrite, overwriteTarget, startImport]);
 
   const selectedCount = useMemo(() => countSelected(loadedFiles, selection), [loadedFiles, selection]);
 
@@ -878,7 +972,11 @@ export function ImportPanel({ budgetId, onClose, onImported, restoreVersionId, r
       setVersionName(restoreVersionName ? `${restoreVersionName} (visszaállítva)` : "Visszaállított verzió");
       setParentId(sourceVersionId);
       try {
-        const files = await getVersionFiles(sourceVersionId);
+        const [files, info] = await Promise.all([
+          getVersionFiles(sourceVersionId),
+          getVersionInfo(sourceVersionId),
+        ]);
+        setRestoreVersionInfo(info ?? null);
         const sources = files.filter((f) => f.kind === "import_source");
         if (sources.length === 0) {
           setRestoreError("Ehhez a verzióhoz nincs mentett eredeti fájl, így nem állítható vissza.");
@@ -886,6 +984,7 @@ export function ImportPanel({ budgetId, onClose, onImported, restoreVersionId, r
         }
 
         const fetched: File[] = [];
+        const origins: Array<LoadedFile["stored"]> = [];
         let failed = 0;
         for (const source of sources) {
           const dl = await getVersionFileDownloadUrlById(source.id);
@@ -894,6 +993,7 @@ export function ImportPanel({ budgetId, onClose, onImported, restoreVersionId, r
           if (!resp.ok) { failed++; continue; }
           const blob = await resp.blob();
           fetched.push(new File([blob], source.fileName, { type: dl.contentType ?? blob.type }));
+          origins.push({ fileId: source.id, versionId: sourceVersionId });
         }
 
         if (fetched.length === 0) {
@@ -905,7 +1005,9 @@ export function ImportPanel({ budgetId, onClose, onImported, restoreVersionId, r
             `${fetched.length}/${sources.length} eredeti fájl töltődött be — ${failed} fájl letöltése nem sikerült, így a visszaállítás hiányos lehet.`,
           );
         }
-        await addFiles(fetched);
+        await addFiles(fetched, origins);
+        // Let the user choose first: overwrite the restored version or save as a new one.
+        setStep("target");
       } catch (err) {
         setRestoreError(err instanceof Error ? err.message : "Hiba a visszaállítás előkészítése közben.");
       } finally {
@@ -975,6 +1077,10 @@ export function ImportPanel({ budgetId, onClose, onImported, restoreVersionId, r
 
         {step === "target" && !restoreLoading && !restoreError && (
           <TargetStep
+            restoreVersion={overwriteTarget}
+            importMode={isOverwrite ? "overwrite" : "new"}
+            onImportModeChange={handleImportModeChange}
+            hasFiles={loadedFiles.length > 0}
             projects={projects}
             budgets={budgetOptions}
             versions={existingVersions}
@@ -1007,8 +1113,15 @@ export function ImportPanel({ budgetId, onClose, onImported, restoreVersionId, r
             selection={selection}
             selectedCount={selectedCount}
             targetLabel={`${selectedProject?.projectCode ? `${selectedProject.projectCode} ` : ""}${selectedProject?.name ?? "Projekt"} / ${selectedBudget?.name ?? "Költségvetés"}`}
-            versionLabel={versionName.trim()}
-            parentLabel={selectedParent?.versionName ?? (existingVersions.length === 0 ? "Gyökér verzió" : "Nincs szülő")}
+            versionLabel={isOverwrite && overwriteTarget ? `„${overwriteTarget.versionName}” felülírása` : versionName.trim()}
+            parentLabel={
+              isOverwrite
+                ? "a verzió jelenlegi tartalmát cseréli"
+                : selectedParent
+                  ? `szülő: ${selectedParent.versionName}`
+                  : "szülő nélkül (önálló verzió)"
+            }
+            continueLabel={isOverwrite ? "Verzió felülírása" : "Importálás indítása"}
             dragOver={dragOver}
             parseError={parseError}
             fileInputRef={fileInputRef}
@@ -1037,7 +1150,8 @@ export function ImportPanel({ budgetId, onClose, onImported, restoreVersionId, r
             <Loader2 size={36} className="animate-spin text-[var(--indigo-500)]" />
             <p className="text-sm text-[var(--slate-600)]">Importálás folyamatban…</p>
             <p className="text-xs text-[var(--slate-400)]">
-              {submittedPayload?.totals.itemCount ?? 0} tétel és {submittedPayload?.mapped.sections.length ?? 0} szekció létrehozása
+              {submittedPayload?.totals.itemCount ?? 0} tétel és {submittedPayload?.mapped.sections.length ?? 0} fejezet mentése
+              {isOverwrite && overwriteTarget ? ` a(z) „${overwriteTarget.versionName}” verzióba` : ""}
             </p>
           </div>
         )}
@@ -1048,11 +1162,14 @@ export function ImportPanel({ budgetId, onClose, onImported, restoreVersionId, r
               <CheckCircle2 size={28} className="text-[var(--emerald-600)]" />
             </div>
             <h3 className="text-base font-semibold text-[var(--slate-800)]">
-              Importálás sikeres!
+              {importOverwrote ? "Felülírás sikeres!" : "Importálás sikeres!"}
             </h3>
             <p className="text-sm text-[var(--slate-500)] text-center max-w-sm">
-              A <strong>{importedVersion.versionName}</strong> verzió létrehozva{" "}
-              {storedTotals.itemCount} tétellel.
+              {importOverwrote ? (
+                <>A(z) <strong>{importedVersion.versionName}</strong> verzió tartalmát felülírtuk, most {storedTotals.itemCount} tételt tartalmaz.</>
+              ) : (
+                <>A(z) <strong>{importedVersion.versionName}</strong> verzió létrejött {storedTotals.itemCount} tétellel.</>
+              )}
             </p>
             <div className="text-xs text-[var(--slate-400)] space-y-0.5 text-center">
               <div>Anyag: <strong className="text-[var(--slate-600)]">{fmt(storedTotals.materialTotal)} Ft</strong></div>
@@ -1065,11 +1182,14 @@ export function ImportPanel({ budgetId, onClose, onImported, restoreVersionId, r
             </div>
             {matchSummary && (
               <div className="px-3 py-2 rounded-lg bg-[var(--slate-50)] border border-[var(--slate-200)] text-xs text-[var(--slate-600)] text-center max-w-md">
-                <div className="font-medium text-[var(--slate-700)] mb-0.5">Tételazonosítás a szülő verzióval</div>
+                <div className="font-medium text-[var(--slate-700)] mb-0.5">
+                  {importOverwrote ? "Tételazonosítás a verzió korábbi tartalmával" : "Tételazonosítás a szülő verzióval"}
+                </div>
                 <span className="text-[var(--emerald-700)] font-semibold">{matchSummary.matchedItems}</span> tétel azonosítva,{" "}
                 <span className="text-green-700 font-semibold">{matchSummary.newItems}</span> új tétel,{" "}
-                <span className="text-red-700 font-semibold">{matchSummary.missingItems}</span> szülő-tétel hiányzik az importból.
-                {matchSummary.missingItems > 0 && (
+                <span className="text-red-700 font-semibold">{matchSummary.missingItems}</span>{" "}
+                {importOverwrote ? "korábbi tétel nem szerepel az importban." : "szülő-tétel hiányzik az importból."}
+                {matchSummary.missingItems > 0 && !importOverwrote && (
                   <div className="text-[var(--slate-400)] mt-0.5">A részleteket a verzió-összehasonlítás mutatja.</div>
                 )}
               </div>
@@ -1230,6 +1350,7 @@ function PreviewStep({
   targetLabel,
   versionLabel,
   parentLabel,
+  continueLabel,
   dragOver,
   parseError,
   fileInputRef,
@@ -1259,6 +1380,7 @@ function PreviewStep({
   targetLabel: string;
   versionLabel: string;
   parentLabel: string;
+  continueLabel: string;
   dragOver: boolean;
   parseError: string | null;
   fileInputRef: React.RefObject<HTMLInputElement | null>;
@@ -1681,7 +1803,7 @@ function PreviewStep({
             className="flex items-center gap-1.5 px-5 py-2 rounded-lg bg-[var(--indigo-600)] text-white text-xs font-medium hover:bg-[var(--indigo-700)] transition-colors disabled:opacity-50 cursor-pointer"
           >
             {loading ? <Loader2 size={12} className="animate-spin" /> : null}
-            Importálás indítása ({payload?.totals.itemCount ?? 0} tétel)
+            {continueLabel} ({payload?.totals.itemCount ?? 0} tétel)
           </button>
         </div>
       )}
@@ -1785,6 +1907,10 @@ function IssueSection({
 }
 
 function TargetStep({
+  restoreVersion,
+  importMode,
+  onImportModeChange,
+  hasFiles,
   projects,
   budgets,
   versions,
@@ -1828,18 +1954,27 @@ function TargetStep({
   onParentIdChange: (value: number | null) => void;
   onPartnerIdChange: (value: number | null) => void;
   onContinue: () => void;
+  /** The version being restored from its source files; null for a plain import. */
+  restoreVersion: VersionInfo | null;
+  importMode: ImportMode;
+  onImportModeChange: (mode: ImportMode) => void;
+  /** Files are already loaded (restore) — continuing goes straight to the preview. */
+  hasFiles: boolean;
 }) {
   const hasVersions = versions.length > 0;
   const canContinue = !loading && !loadingBudgets && !loadingVersions;
+  const isOverwrite = importMode === "overwrite" && restoreVersion !== null;
 
   return (
     <div className="p-5 space-y-5 max-w-3xl">
       <div>
         <h3 className="text-sm font-semibold text-[var(--slate-800)] mb-1">
-          Import célja
+          {restoreVersion ? "Visszaállítás célja" : "Import célja"}
         </h3>
         <p className="text-xs text-[var(--slate-500)]">
-          A projekt, költségvetés és szülő verzió kiválasztása után az Excel ellenőrzések már ehhez a verziófához készülnek.
+          {restoreVersion
+            ? `A(z) „${restoreVersion.versionName}” verzió mentett eredeti fájljai betöltődtek. Válaszd ki, hová kerüljön a visszaállított tartalom.`
+            : "Válaszd ki a projektet és a költségvetést, ahová az import kerül. A szülő verzió megadása nem kötelező."}
         </p>
       </div>
 
@@ -1847,6 +1982,63 @@ function TargetStep({
         <div className="flex items-start gap-2 px-4 py-3 rounded-lg bg-red-50 border border-red-200">
           <XCircle size={16} className="text-red-500 mt-0.5 shrink-0" />
           <p className="text-sm text-red-700">{error}</p>
+        </div>
+      )}
+
+      {restoreVersion && (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={() => onImportModeChange("overwrite")}
+            className={`flex items-start gap-2.5 p-3 rounded-lg border text-left transition-colors cursor-pointer ${
+              isOverwrite
+                ? "border-amber-400 bg-amber-50 ring-1 ring-amber-400"
+                : "border-[var(--slate-200)] bg-white hover:bg-[var(--slate-50)]"
+            }`}
+          >
+            <RotateCcw size={16} className={`mt-0.5 shrink-0 ${isOverwrite ? "text-amber-700" : "text-[var(--slate-400)]"}`} />
+            <span className="min-w-0">
+              <span className="block text-xs font-semibold text-[var(--slate-800)]">A jelenlegi verzió felülírása</span>
+              <span className="block text-[11px] text-[var(--slate-500)] mt-0.5">
+                A(z) „{restoreVersion.versionName}” verzió tartalmát a fájlok alapján teljesen lecseréljük. Mentés előtt jóváhagyást kérünk.
+              </span>
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onImportModeChange("new")}
+            className={`flex items-start gap-2.5 p-3 rounded-lg border text-left transition-colors cursor-pointer ${
+              !isOverwrite
+                ? "border-[var(--indigo-400)] bg-[var(--indigo-50)] ring-1 ring-[var(--indigo-400)]"
+                : "border-[var(--slate-200)] bg-white hover:bg-[var(--slate-50)]"
+            }`}
+          >
+            <GitBranch size={16} className={`mt-0.5 shrink-0 ${!isOverwrite ? "text-[var(--indigo-600)]" : "text-[var(--slate-400)]"}`} />
+            <span className="min-w-0">
+              <span className="block text-xs font-semibold text-[var(--slate-800)]">Mentés új verzióként</span>
+              <span className="block text-[11px] text-[var(--slate-500)] mt-0.5">
+                A(z) „{restoreVersion.versionName}” verzió változatlan marad, a visszaállított tartalom új verzióba kerül.
+              </span>
+            </span>
+          </button>
+        </div>
+      )}
+
+      {isOverwrite && restoreVersion && (
+        <div className="flex items-start gap-2 px-4 py-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800">
+          <AlertTriangle size={14} className="text-amber-500 mt-0.5 shrink-0" />
+          <div className="space-y-1">
+            <p>
+              A(z) <strong>„{restoreVersion.versionName}”</strong> verzió jelenlegi tartalma ({restoreVersion.itemCount} tétel,{" "}
+              {fmt(restoreVersion.grandTotal)} Ft) elvész, helyére a fájlokból beolvasott tételek kerülnek. A verzió neve, típusa,
+              partnere és helye a verziófában nem változik.
+            </p>
+            <p>
+              A tételeket a verzió jelenlegi tartalmához azonosítjuk, így a többi verzióval való összehasonlítás továbbra is tételenként működik.
+              {restoreVersion.childCount > 0 &&
+                ` A belőle készült ${restoreVersion.childCount} verzió tartalma nem változik, mert minden verzió a saját teljes tétellistáját tárolja.`}
+            </p>
+          </div>
         </div>
       )}
 
@@ -1858,7 +2050,7 @@ function TargetStep({
           <select
             value={selectedProjectId ?? ""}
             onChange={(event) => onProjectIdChange(event.target.value ? Number(event.target.value) : null)}
-            disabled={loading}
+            disabled={loading || isOverwrite}
             className="w-full h-9 px-3 text-sm border border-[var(--slate-200)] rounded-lg focus:outline-none focus:ring-2 focus:ring-[var(--indigo-500)] focus:border-transparent bg-white text-[var(--slate-800)] disabled:bg-[var(--slate-50)]"
           >
             <option value="">Válassz projektet…</option>
@@ -1877,7 +2069,7 @@ function TargetStep({
           <select
             value={selectedBudgetId ?? ""}
             onChange={(event) => onBudgetIdChange(event.target.value ? Number(event.target.value) : null)}
-            disabled={loading || loadingBudgets || !selectedProjectId}
+            disabled={loading || loadingBudgets || !selectedProjectId || isOverwrite}
             className="w-full h-9 px-3 text-sm border border-[var(--slate-200)] rounded-lg focus:outline-none focus:ring-2 focus:ring-[var(--indigo-500)] focus:border-transparent bg-white text-[var(--slate-800)] disabled:bg-[var(--slate-50)]"
           >
             <option value="">{loadingBudgets ? "Költségvetések betöltése…" : "Válassz költségvetést…"}</option>
@@ -1888,10 +2080,12 @@ function TargetStep({
         </div>
       </div>
 
+      {!isOverwrite && (
+      <>
       <div>
         <label className="block text-[10px] font-semibold text-[var(--slate-400)] uppercase tracking-[0.8px] mb-1.5">
           <GitBranch size={10} className="inline mr-1" />
-          {hasVersions ? "Szülő verzió *" : "Szülő verzió"}
+          Szülő verzió (opcionális)
         </label>
         {!selectedBudgetId ? (
           <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-[var(--slate-50)] border border-[var(--slate-200)] text-xs text-[var(--slate-500)]">
@@ -1914,7 +2108,7 @@ function TargetStep({
             onChange={(event) => onParentIdChange(event.target.value ? Number(event.target.value) : null)}
             className="w-full h-9 px-3 text-sm border border-[var(--slate-200)] rounded-lg focus:outline-none focus:ring-2 focus:ring-[var(--indigo-500)] focus:border-transparent bg-white text-[var(--slate-800)]"
           >
-            <option value="">Válassz szülő verziót…</option>
+            <option value="">Nincs szülő (önálló verzió)</option>
             {versions.map((version) => (
               <option key={version.id} value={version.id}>
                 {version.versionName} ({version.versionType === "contracted" ? "Szerződött" : version.versionType === "unpriced" ? "Árazatlan" : "Ajánlati"})
@@ -1923,10 +2117,16 @@ function TargetStep({
             ))}
           </select>
         )}
-        {hasVersions && (
+        {hasVersions && parentId !== null && (
           <p className="mt-1 text-[10px] text-[var(--slate-400)]">
             Az importált tételeket a szülő verzió tételeihez azonosítjuk (tételszám, megnevezés, fejezet alapján).
             Alvállalkozói ajánlatnál a kiküldött árazatlan verziót válaszd.
+          </p>
+        )}
+        {hasVersions && parentId === null && (
+          <p className="mt-1 text-[10px] text-[var(--slate-500)]">
+            Szülő nélkül önálló verzió jön létre, a tételek új azonosítót kapnak. Ha a többi verzióval tételenként
+            szeretnéd összehasonlítani (pl. alvállalkozói ajánlatnál), válaszd ki azt a verziót, amelyből az Excel készült.
           </p>
         )}
       </div>
@@ -2003,6 +2203,9 @@ function TargetStep({
         </div>
       </div>
 
+      </>
+      )}
+
       <div className="flex items-center justify-end pt-3 border-t border-[var(--slate-100)]">
         <button
           onClick={onContinue}
@@ -2010,7 +2213,7 @@ function TargetStep({
           className="flex items-center gap-1.5 px-5 py-2.5 rounded-lg bg-[var(--indigo-600)] text-white text-sm font-medium hover:bg-[var(--indigo-700)] transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
         >
           {loading ? <Loader2 size={14} className="animate-spin" /> : <FileSpreadsheet size={14} />}
-          Excel import folytatása
+          {hasFiles ? "Tovább az előnézetre" : "Excel import folytatása"}
         </button>
       </div>
     </div>

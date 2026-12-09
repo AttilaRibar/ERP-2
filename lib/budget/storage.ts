@@ -3,7 +3,9 @@
  *
  * Every version stores its complete content, so reading a version is a plain
  * `WHERE version_id = ?` — no ancestor walk. Writes always replace the whole
- * content of a version inside the caller's transaction.
+ * content of a version inside the caller's transaction. Because nothing is
+ * inherited, overwriting a version never changes the content of the versions
+ * derived from it.
  */
 import { asc, eq, inArray, sql } from "drizzle-orm";
 import { db } from "@/lib/db";
@@ -305,12 +307,47 @@ export interface VerifiedVersionInput {
 }
 
 /**
- * Creates a version with its full content in ONE transaction and proves that
- * what is stored is exactly what was approved:
+ * Writes the full content of `versionId` and proves, inside the caller's
+ * transaction, that what is stored is exactly what was approved:
  *   1. every item / section is read back and compared field by field,
  *   2. the database's own totals must equal the approved totals.
- * Any difference throws a {@link ContentVerificationError} and rolls the whole
- * import back — a version with wrong numbers is never left behind.
+ * Any difference throws a {@link ContentVerificationError}, which rolls the
+ * caller's transaction back.
+ */
+async function writeVerifiedContent(
+  tx: Tx,
+  versionId: number,
+  items: BudgetItemInput[],
+  sections: SectionInput[],
+  expectedTotals: ItemTotals,
+): Promise<ItemTotals> {
+  await writeVersionContent(tx, versionId, items, sections);
+
+  const problems = await verifyVersionContent(tx, versionId, items, sections);
+  if (problems.length > 0) {
+    const shown = problems.slice(0, 5).join("; ");
+    const more = problems.length > 5 ? ` (és további ${problems.length - 5} eltérés)` : "";
+    throw new ContentVerificationError(
+      `Az adatbázisba írt tartalom eltér az importálandótól, ezért az importot visszavontuk: ${shown}${more}`,
+      problems,
+    );
+  }
+
+  const storedTotals = await storedVersionTotals(tx, versionId);
+  if (!totalsMatch(storedTotals, expectedTotals)) {
+    throw new ContentVerificationError(
+      `Az adatbázisban tárolt összesítés eltér az előnézettől (előnézet: ${describeTotals(expectedTotals)}; ` +
+      `tárolt: ${describeTotals(storedTotals)}), ezért az importot visszavontuk.`,
+    );
+  }
+  return storedTotals;
+}
+
+/**
+ * Creates a version with its full content in ONE transaction and proves that
+ * what is stored is exactly what was approved (see {@link writeVerifiedContent}).
+ * Any difference rolls the whole import back — a version with wrong numbers is
+ * never left behind.
  */
 export async function insertVerifiedVersion(
   input: VerifiedVersionInput,
@@ -327,26 +364,41 @@ export async function insertVerifiedVersion(
         importIssues: input.importIssues,
       })
       .returning({ id: versions.id });
-    await writeVersionContent(tx, created.id, input.items, input.sections);
-
-    const problems = await verifyVersionContent(tx, created.id, input.items, input.sections);
-    if (problems.length > 0) {
-      const shown = problems.slice(0, 5).join("; ");
-      const more = problems.length > 5 ? ` (és további ${problems.length - 5} eltérés)` : "";
-      throw new ContentVerificationError(
-        `Az adatbázisba írt tartalom eltér az importálandótól, ezért az importot visszavontuk: ${shown}${more}`,
-        problems,
-      );
-    }
-
-    const storedTotals = await storedVersionTotals(tx, created.id);
-    if (!totalsMatch(storedTotals, input.expectedTotals)) {
-      throw new ContentVerificationError(
-        `Az adatbázisban tárolt összesítés eltér az előnézettől (előnézet: ${describeTotals(input.expectedTotals)}; ` +
-        `tárolt: ${describeTotals(storedTotals)}), ezért az importot visszavontuk.`,
-      );
-    }
+    const storedTotals = await writeVerifiedContent(tx, created.id, input.items, input.sections, input.expectedTotals);
     return { versionId: created.id, storedTotals };
+  });
+}
+
+export interface VerifiedOverwriteInput {
+  versionId: number;
+  importIssues: VersionImportIssues | null;
+  items: BudgetItemInput[];
+  sections: SectionInput[];
+  /** The totals the user approved (import preview). */
+  expectedTotals: ItemTotals;
+}
+
+/**
+ * Replaces the full content of an EXISTING version in one transaction, with
+ * the same read-back and totals verification as {@link insertVerifiedVersion}.
+ * On any difference the old content stays untouched.
+ *
+ * Name, type, partner and lineage (`parent_id`) are kept. Other versions —
+ * including the ones derived from this one — are not affected: every version
+ * stores its own complete content.
+ */
+export async function overwriteVerifiedVersion(
+  input: VerifiedOverwriteInput,
+): Promise<{ storedTotals: ItemTotals }> {
+  return db.transaction(async (tx) => {
+    const updated = await tx
+      .update(versions)
+      .set({ importIssues: input.importIssues })
+      .where(eq(versions.id, input.versionId))
+      .returning({ id: versions.id });
+    if (updated.length === 0) throw new Error("A felülírandó verzió nem található");
+    const storedTotals = await writeVerifiedContent(tx, input.versionId, input.items, input.sections, input.expectedTotals);
+    return { storedTotals };
   });
 }
 
