@@ -1703,7 +1703,12 @@ function PreviewStep({
                                                   </button>
                                                 </td>
                                                 <td className="px-2 py-0.5 text-[var(--indigo-600)] font-mono">{item.itemNumber}</td>
-                                                <td className="px-2 py-0.5 text-[var(--slate-700)] max-w-[180px] truncate" title={item.name}>{item.name}</td>
+                                                <td
+                                                  className="px-2 py-0.5 text-[var(--slate-700)] max-w-[180px] truncate"
+                                                  title={item.notes ? `${item.name}\n\nMegjegyzés: ${item.notes}` : item.name}
+                                                >
+                                                  {item.name}
+                                                </td>
                                                 <td className="px-2 py-0.5 text-right tabular-nums text-[var(--slate-600)]">{item.quantity}</td>
                                                 <td className="px-2 py-0.5 text-[var(--slate-500)]">{item.unit}</td>
                                                 <td className="px-2 py-0.5 text-right tabular-nums text-[var(--slate-600)]">{fmt(item.materialUnitPrice)}</td>

@@ -353,6 +353,91 @@ test("chapter row with a subtotal in the total columns is still a chapter", () =
   assert.equal(r.readErrors.length, 0, JSON.stringify(r.readErrors));
 });
 
+// KOKI-style tender template: section title as the name header, header-less
+// tételszám column, "Mért. egys.", "Menny." only in the second header row,
+// "Összesen anyag+díj" cross-check, offered type + remarks columns.
+function kokiSheet(title: string, body: unknown[][]): { aoa: unknown[][]; merges: XLSX.Range[] } {
+  const r = (r0: number, c0: number, r1: number, c1: number): XLSX.Range => ({ s: { r: r0, c: c0 }, e: { r: r1, c: c1 } });
+  return {
+    aoa: [
+      ["", "KOKI", "", "", "", title],
+      ["", "MEGJEGYZÉSEK:", "", "", "VÁLLALKOZÓ CÉG NEVE:"],
+      ["", "1. A költségtábla változtatás nélkül töltendő ki!"],
+      ["", "5. Csak az egységár anyag / egységár díj tétel (SÁRGA MEZŐK) kitöltésére van szükség."],
+      [],
+      ["", title, "MEGAJÁNLOTT TÍPUS", "MÉRT. EGYS.", "EGYSÉGÁR ANYAG", "EGYSÉGÁR DÍJ", "", "", "", "", "Megjegyzések"],
+      ["", "", "", "", "HUF", "HUF", "MENNY.", "ÖSSZESEN ANYAG", "ÖSSZESEN DÍJ", "ÖSSZESEN ANYAG+DÍJ", ""],
+      ...body,
+    ],
+    merges: [r(5, 0, 6, 0), r(5, 1, 6, 1), r(5, 2, 6, 2), r(5, 3, 6, 3), r(5, 6, 5, 9)],
+  };
+}
+
+test("KOKI template: section-title name header, header-less tételszám, notes, placeholders", () => {
+  const title = "IV.7 Szerelési anyagok, egyéb tételek";
+  const r = parseExcelBuffer(book({
+    "Főösszesítő": {
+      aoa: [["", "FŐÖSSZESÍTŐ"], ["", "", "", "", "", "", "ÖSSZESEN ANYAG", "ÖSSZESEN DÍJ"], ["IV.7", title, "", "", "", "", 1000, 500]],
+    },
+    "IV.7 Szerelési anyagok, egyéb t": kokiSheet(title, [
+      ["", "Az elosztó berendezések Schrack vagy ezzel egyenértékű kivitelben. A gyártási műhelyterveket a gyártó cégnek kell elkészítenie, a megvalósulási tervdokumentációval együtt."],
+      ["", "Kábelek, vezetékek"],
+      ["1.", "NYM-J 3x1,5 mm2", "Kabelgyar Kft", "fm", 300, 800, 10, 3000, 8000, 11000, "Mennyiségi probléma!"],
+      ["2.1", "Kötődoboz", "-", "db", 100, 50, 4, 400, 200, 600, ""],
+      [2, "Egység nélküli tétel", "", "", 1000, 0, 1, 1000, 0, 1000, ""],
+      ["", "mint előző, de IP65", "OBO-Bettermann", "db", 150, 50, 2, 300, 100, 400, ""],
+      ["", "EGYÉB TÉTELEK"],
+      ["", "Egyéb 1", "", "", "", "", 0, 0, 0, 0, ""],
+      ["", "Egyéb 2", "", "", "", "", 0, 0, 0, 0, ""],
+      [],
+      ["", title, "", "", "", "", "", 4700, 8300, 13000, ""],
+    ]),
+  }));
+
+  assert.deepEqual(r.skippedSheets, ["Főösszesítő"]);
+  assert.equal(r.items.length, 4, JSON.stringify(r.items.map((i) => i.name)));
+  assert.deepEqual(r.items.map((i) => i.itemNumber), ["1.", "2.1", "2", ""]);
+  assert.deepEqual(r.items.map((i) => i.name), ["NYM-J 3x1,5 mm2", "Kötődoboz", "Egység nélküli tétel", "mint előző, de IP65"]);
+  assert.deepEqual(r.items.map((i) => i.unit), ["fm", "db", "", "db"]);
+  assert.equal(r.items[0].quantity, 10);
+  assert.equal(r.items[0].materialUnitPrice, 300);
+  assert.equal(r.items[0].feeUnitPrice, 800);
+  assert.equal(r.totals.materialTotal, 4700, "every priced row is imported, the title row is the section total");
+  assert.equal(r.totals.feeTotal, 8300);
+  assert.deepEqual(r.items.map((i) => i.notes), [
+    "Megajánlott típus: Kabelgyar Kft | Mennyiségi probléma!",
+    "",
+    "",
+    "Megajánlott típus: OBO-Bettermann",
+  ]);
+  // The explanatory paragraph does not become a chapter; empty template rows are no chapters either.
+  assert.ok(r.items.every((i) => i.subCategory === "Kábelek, vezetékek"), JSON.stringify(r.items.map((i) => i.subCategory)));
+  assert.deepEqual(r.sheetSummaries[0].subCategories, ["Kábelek, vezetékek"]);
+  // Only the row without a unit is reported; the anyag+díj column is a cross-check, not an unmapped price.
+  assert.deepEqual(r.readErrors.map((e) => [e.row, e.message]), [[12, "Hiányzik a mértékegység — a tétel egység nélkül került be"]]);
+  assert.equal(r.formulaErrors.length, 0, JSON.stringify(r.formulaErrors));
+
+  const mapped = mapParsedDataToBudget(r);
+  assert.equal(mapped.items[0].notes, "Megajánlott típus: Kabelgyar Kft | Mennyiségi probléma!");
+});
+
+test("two-row header: a group label is not carried onto 'Menny.' even without merge info", () => {
+  const r = parseExcelBuffer(book({
+    "Munka1": {
+      aoa: [
+        ["Tsz.", "Megnevezés", "M.e.", "Egységár anyag", "Egységár díj", "", "", ""],
+        ["", "", "", "Ft", "Ft", "Menny.", "Összesen anyag", "Összesen díj"],
+        ["1", "Tétel", "db", 10, 5, 3, 30, 15],
+      ],
+    },
+  }));
+  assert.equal(r.items.length, 1, JSON.stringify(r));
+  assert.equal(r.items[0].quantity, 3);
+  assert.equal(r.items[0].materialUnitPrice, 10);
+  assert.equal(r.items[0].feeUnitPrice, 5);
+  assert.equal(r.readErrors.length + r.formulaErrors.length, 0, JSON.stringify([...r.readErrors, ...r.formulaErrors]));
+});
+
 test("storage validation refuses numbers that cannot be stored", () => {
   const base = {
     itemCode: "x", sequenceNo: 1, itemNumber: "1", name: "A", quantity: 1, unit: "db",
