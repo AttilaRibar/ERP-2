@@ -67,7 +67,7 @@ export function mapParsedDataToBudget(parsed: ExcelParseResult): MappedBudgetDat
       unit: item.unit,
       materialUnitPrice: normalizeUnitPrice(item.materialUnitPrice),
       feeUnitPrice: normalizeUnitPrice(item.feeUnitPrice),
-      notes: "",
+      notes: item.notes ?? "",
       sectionCode,
       alternativeOfItemCode: null,
     });

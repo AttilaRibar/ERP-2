@@ -9,6 +9,10 @@
  *  - kétsoros fejléc:  … | Egységár        | Összesen        (összevont cellák)
  *                      … | Anyag | Díj     | Anyag | Díj
  *  - egyösszegű ár:    … | Egységár | Összesen  (anyag/díj bontás nélkül → az anyag mezőbe kerül)
+ *  - kiírási sablon (pl. KOKI):  <üres> | <fejezetcím> | Megajánlott típus | Mért. egys. | Egységár anyag | Egységár díj | …
+ *                                       |             |                   |             | HUF            | HUF          | Menny. | Összesen anyag | Összesen díj | Összesen anyag+díj | Megjegyzések
+ *    → a megnevezés oszlopát a tartalma, a fejléc nélküli tételszám oszlopot a számozás alapján ismerjük fel;
+ *      a „Megajánlott típus” és a „Megjegyzés” oszlop a tétel megjegyzésébe kerül.
  * The "összesen" columns are optional; when missing they are computed.
  *
  * Data integrity rules — what the preview shows is exactly what gets stored:
@@ -54,6 +58,11 @@ export interface ParsedBudgetItem {
   excelFeeTotal: number | null;
   /** Short, human readable notes about price problems in this row (derived price, mismatch …). */
   priceNotes: string[];
+  /**
+   * Item remark imported from the Excel: the offered type / make ("Megajánlott típus: …")
+   * and the "Megjegyzés" column, joined with " | ". Empty when the sheet has neither.
+   */
+  notes: string;
   /** Main category (worksheet name) */
   mainCategory: string;
   /** Sub-category within the worksheet (e.g. "71 Elektromosenergia-ellátás") */
@@ -143,6 +152,15 @@ interface ColumnMap {
    * row must add up to it.
    */
   TOTAL: number;
+  /** Offered type / make ("Megajánlott típus", "Gyártmány"). Imported into the item notes. -1 if absent. */
+  TYPE: number;
+  /** Remarks ("Megjegyzés"). Imported into the item notes. -1 if absent. */
+  NOTES: number;
+  /**
+   * Header text of the name column when it is not a "Megnevezés"-like label but
+   * the section title (KOKI-style sheets). A row repeating it is the section total.
+   */
+  nameTitle: string | null;
   /** Header text per column (merged for two-row headers). */
   headers: string[];
 }
@@ -178,13 +196,62 @@ const RE_BARE_MAT = /^anyag(\s*[aá]r)?(\s*\(.+\))?$/;
 const RE_BARE_FEE = /^((munka|szerel[eé]si\s*)?d[ií]j|(munka)?b[eé]r)(\s*\(.+\))?$/;
 /** Header words that make an unmapped column look like it carries money. */
 const RE_PRICE_LIKE = /(anyag|d[ií]j|b[eé]r(?![a-záéíóöőúüű])|[aá]r(\s|$|\.)|[oö]ssz|[eé]rt[eé]k|ft|huf|eur|szerel|k[oö]lts[eé]g)/;
+/** Remarks column: "Megjegyzés(ek)", "Megj.", "Észrevétel". */
+const RE_NOTES_HEADER = /^(megjegyz|megj\.|[eé]szrev[eé]tel|comment|remark)/;
+/** Offered product column: "Megajánlott típus", "Ajánlott termék", "Gyártmány", "Gyártó", "Márka". */
+const RE_TYPE_HEADER =
+  /^((meg)?aj[aá]nlott\s*(t[ií]pus|term[eé]k|gy[aá]rtm[aá]ny|eszk[oö]z|berendez[eé]s)|gy[aá]rtm[aá]ny|gy[aá]rt[oó]$|m[aá]rka$|t[ií]pus\s*\/\s*gy[aá]rtm[aá]ny)/;
+
+/** How many rows below the header are looked at to infer header-less columns. */
+const SAMPLE_ROWS = 60;
+
+/**
+ * The column holding the most text in the sample rows (the item descriptions),
+ * among the columns not taken by another role. -1 if no column holds text.
+ */
+function textiestColumn(sample: unknown[][], width: number, taken: Set<number>): number {
+  let best = -1;
+  let bestScore = 0;
+  for (let c = 0; c < width; c++) {
+    if (taken.has(c)) continue;
+    let score = 0;
+    for (const r of sample) {
+      const v = r?.[c];
+      if (typeof v === "string" && /\p{L}/u.test(v)) score += Math.min(v.trim().length, 200);
+    }
+    if (score > bestScore) {
+      best = c;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
+/** "1", "1.", "2.1", "1.2.3", "A-1", "T12" — a value that numbers an item, or a dash. */
+const RE_NUMBERING = /^([A-Za-z]{0,4}[-.]?\d+([.\-/]\d+)*\.?|[-–—])$/;
+
+/** Most filled cells of the column number items (used for a numbering column that has no header). */
+function looksLikeNumbering(values: unknown[]): boolean {
+  let filled = 0;
+  let numbering = 0;
+  for (const v of values) {
+    if (v === "" || v === null || v === undefined) continue;
+    filled++;
+    if (typeof v === "number" ? Number.isFinite(v) : RE_NUMBERING.test(String(v).trim())) numbering++;
+  }
+  return numbering >= 2 && numbering >= filled * 0.8;
+}
 
 /**
  * Role-based header detection.
  * Each cell is classified into a role by matching against text patterns.
  * Works for any layout containing the required columns regardless of order or extra columns.
+ *
+ * `sample` (the rows below the header) is used only for columns the header text
+ * cannot identify: a name column titled with the section name, and a tételszám
+ * column without any header.
  */
-function detectColumnMap(row: unknown[] | undefined): ColumnMap | null {
+function detectColumnMap(row: unknown[] | undefined, sample?: unknown[][]): ColumnMap | null {
   if (!row || row.length < 4) return null;
   const cells = row.map(normHeader);
 
@@ -194,6 +261,7 @@ function detectColumnMap(row: unknown[] | undefined): ColumnMap | null {
   const map: ColumnMap = {
     SSZ: -1, ITEM_NUM: null, NAME: -1, QUANTITY: -1, UNIT: -1,
     MAT_UNIT: -1, FEE_UNIT: -1, MAT_TOTAL: -1, FEE_TOTAL: -1, UNIT_PRICE: -1, TOTAL: -1,
+    TYPE: -1, NOTES: -1, nameTitle: null,
     headers: row.map((c) => (typeof c === "string" ? c.replace(/\s+/g, " ").trim() : "")),
   };
 
@@ -201,10 +269,22 @@ function detectColumnMap(row: unknown[] | undefined): ColumnMap | null {
     const c = cells[i];
     if (!c) continue;
 
+    // Remarks / offered type — text columns, never prices.
+    if (map.NOTES < 0 && RE_NOTES_HEADER.test(c)) { map.NOTES = i; continue; }
+    if (map.TYPE < 0 && RE_TYPE_HEADER.test(c)) { map.TYPE = i; continue; }
+
     const isAnyag = RE_ANYAG.test(c);
     const isDij = RE_DIJ.test(c);
     const isOssz = RE_OSSZ.test(c);
     const isEgys = RE_EGYSAR.test(c);
+
+    // "Összesen anyag+díj" / "Egységár anyag+díj": combined (cross-check) columns
+    // next to the anyag/díj split — never the material or the fee alone.
+    if (isAnyag && isDij && (isOssz || isEgys)) {
+      if (isOssz && map.TOTAL < 0) map.TOTAL = i;
+      else if (!isOssz && map.UNIT_PRICE < 0) map.UNIT_PRICE = i;
+      continue;
+    }
 
     // Totals (checked before unit prices because both contain "anyag"/"díj")
     if (map.MAT_TOTAL < 0 && isAnyag && isOssz) { map.MAT_TOTAL = i; continue; }
@@ -219,7 +299,7 @@ function detectColumnMap(row: unknown[] | undefined): ColumnMap | null {
     // Unit — before quantity, so "mennyiségi egység" is not taken as quantity
     if (
       map.UNIT < 0 &&
-      /^(egys[eé]g|egys\.?|m\.?\s*e\.?|m[eé]rt[eé]kegys[eé]g|menny(is[eé]gi|\.)?\s*egys(\.|[eé]g)?|unit|me)$/.test(c)
+      /^(egys[eé]g|egys\.?|m\.?\s*e\.?|m[eé]rt(\.|[eé]k)?\s*egys(\.|[eé]g)?|menny(is[eé]gi|\.)?\s*egys(\.|[eé]g)?|unit|me)$/.test(c)
     ) { map.UNIT = i; continue; }
 
     // Combined price columns (no anyag/díj split)
@@ -254,7 +334,7 @@ function detectColumnMap(row: unknown[] | undefined): ColumnMap | null {
 
   const used = () => new Set<number>([
     map.SSZ, map.ITEM_NUM ?? -1, map.NAME, map.QUANTITY, map.UNIT, map.MAT_UNIT, map.FEE_UNIT,
-    map.MAT_TOTAL, map.FEE_TOTAL, map.UNIT_PRICE, map.TOTAL,
+    map.MAT_TOTAL, map.FEE_TOTAL, map.UNIT_PRICE, map.TOTAL, map.TYPE, map.NOTES,
   ]);
 
   // Bare "Anyag" / "Díj" / "Munkadíj" / "Szerelési díj" headers (no "egységár" /
@@ -286,6 +366,29 @@ function detectColumnMap(row: unknown[] | undefined): ColumnMap | null {
     for (let i = 0; i < cells.length; i++) {
       if (taken.has(i)) continue;
       if (cells[i].length > 0 && !RE_PRICE_LIKE.test(cells[i])) { map.NAME = i; break; }
+    }
+    // The header gave no usable name label (e.g. it holds a section title such as
+    // "IV.7 Szerelési anyagok"): the name column is the one holding the item texts.
+    if (map.NAME < 0 && sample) {
+      const width = Math.max(cells.length, ...sample.map((r) => r?.length ?? 0));
+      map.NAME = textiestColumn(sample, width, taken);
+    }
+    // Last resort: a type / make column is still better than no name at all.
+    if (map.NAME < 0 && map.TYPE >= 0) {
+      map.NAME = map.TYPE;
+      map.TYPE = -1;
+    }
+    const title = map.NAME >= 0 ? map.headers[map.NAME] : "";
+    if (title.length >= 4 && /\p{L}/u.test(title)) map.nameTitle = title;
+  }
+
+  // A tételszám column without a header: the first header-less column left of the
+  // name whose cells number the items ("1.", "2.1", 36 …).
+  if (map.SSZ < 0 && map.ITEM_NUM === null && map.NAME > 0 && sample) {
+    const taken = used();
+    for (let i = 0; i < map.NAME; i++) {
+      if (taken.has(i) || cells[i]) continue;
+      if (looksLikeNumbering(sample.map((r) => r?.[i]))) { map.ITEM_NUM = i; break; }
     }
   }
 
@@ -323,34 +426,79 @@ function isSubHeaderRow(row: unknown[] | undefined): boolean {
 /**
  * Merges a two-row header into one: group labels of the top row (merged cells
  * only carry a value in their first column) are carried to the right over the
- * columns that have a sub-label, e.g. "Egységár" + "Anyag" → "Egységár Anyag".
+ * columns that have a price sub-label, e.g. "Egységár" + "Anyag" → "Egységár Anyag".
+ *
+ * The carry stops at the end of the top cell's merged range (when known), at an
+ * empty merged top cell, and at a sub-label that is a header of its own: in
+ * "Egységár díj | <üres, összevont> / HUF | Menny." the "Menny." column must not
+ * become "Egységár díj Menny.".
+ *
+ * `topSpans`: start column → end column of the horizontally merged cells of the top row.
  */
-function mergeHeaderRows(top: unknown[], bottom: unknown[]): string[] {
+function mergeHeaderRows(top: unknown[], bottom: unknown[], topSpans: Map<number, number> = new Map()): string[] {
   const len = Math.max(top.length, bottom.length);
   const merged: string[] = [];
   let group = "";
+  let groupEnd = Infinity;
   for (let i = 0; i < len; i++) {
     const t = typeof top[i] === "string" ? (top[i] as string).trim() : "";
     const b = typeof bottom[i] === "string" ? (bottom[i] as string).trim() : "";
-    if (t) group = b ? t : "";
-    const label = t || (b ? group : "");
-    merged.push([label, b].filter(Boolean).join(" "));
+    const span = topSpans.get(i);
+    if (t || span !== undefined) {
+      group = t && b ? t : "";
+      groupEnd = span ?? Infinity;
+    } else if (i > groupEnd) {
+      group = "";
+    }
+    const carry = !t && b !== "" && group !== "" && RE_SUBLABEL.test(normHeader(b));
+    if (!t && b && !carry) group = "";
+    merged.push([t || (carry ? group : ""), b].filter(Boolean).join(" "));
   }
   return merged;
 }
 
-/** Finds the header within the first rows. Returns the last header row index (data starts after it). */
-function findHeader(data: unknown[][], maxScan = 30): { col: ColumnMap; lastHeaderRow: number } | null {
+/** Horizontally merged cells starting on the given data row: start column → end column. */
+function mergedSpansOnRow(merges: XLSX.Range[] | undefined, row: number): Map<number, number> {
+  const spans = new Map<number, number>();
+  for (const m of merges ?? []) {
+    if (m.s.r === row && m.e.c > m.s.c) spans.set(m.s.c, m.e.c);
+  }
+  return spans;
+}
+
+/**
+ * Finds the header within the first rows. Returns the last header row index (data starts after it).
+ * `merges` are the sheet's merged ranges in data coordinates (relative to the first used cell).
+ */
+function findHeader(
+  data: unknown[][],
+  maxScan = 30,
+  merges?: XLSX.Range[],
+): { col: ColumnMap; lastHeaderRow: number } | null {
   const limit = Math.min(data.length, maxScan);
   for (let i = 0; i < limit; i++) {
     if (isSubHeaderRow(data[i + 1])) {
-      const merged = detectColumnMap(mergeHeaderRows(data[i] ?? [], data[i + 1] ?? []));
+      const merged = detectColumnMap(
+        mergeHeaderRows(data[i] ?? [], data[i + 1] ?? [], mergedSpansOnRow(merges, i)),
+        data.slice(i + 2, i + 2 + SAMPLE_ROWS),
+      );
       if (merged) return { col: merged, lastHeaderRow: i + 1 };
     }
-    const single = detectColumnMap(data[i]);
+    const single = detectColumnMap(data[i], data.slice(i + 1, i + 1 + SAMPLE_ROWS));
     if (single) return { col: single, lastHeaderRow: i };
   }
   return null;
+}
+
+/** The sheet's merged ranges shifted to sheet_to_json coordinates (which start at the first used cell). */
+function sheetMerges(ws: XLSX.WorkSheet): XLSX.Range[] {
+  const range = ws["!ref"] ? XLSX.utils.decode_range(ws["!ref"]) : null;
+  const r0 = range?.s.r ?? 0;
+  const c0 = range?.s.c ?? 0;
+  return (ws["!merges"] ?? []).map((m) => ({
+    s: { r: m.s.r - r0, c: m.s.c - c0 },
+    e: { r: m.e.r - r0, c: m.e.c - c0 },
+  }));
 }
 
 /** A repeated header row inside the data area (printed on every page). Never contains numbers. */
@@ -484,11 +632,55 @@ function isSummaryRow(row: unknown[], col: ColumnMap): boolean {
       /total\b/.test(t)
     );
   };
-  if (check(cellText(row[col.NAME]))) return true;
+  const name = cellText(row[col.NAME]);
+  if (check(name)) return true;
   // Some formats place the summary text in the sequence / item-number column
   if (col.SSZ >= 0 && check(cellText(row[col.SSZ]))) return true;
   if (col.ITEM_NUM !== null && check(cellText(row[col.ITEM_NUM]))) return true;
+  // KOKI-style sheets close the section with a row repeating its title (sometimes without "összesen").
+  if (col.nameTitle && name) {
+    const n = name.toLowerCase();
+    const t = col.nameTitle.toLowerCase();
+    if (n === t || n.startsWith(`${t} `)) return true;
+  }
   return false;
+}
+
+/** Quantity and unit-price cells are empty and there is no unit. */
+function hasNoItemData(row: unknown[], col: ColumnMap): boolean {
+  return (
+    isEmptyCell(row[col.QUANTITY]) &&
+    priceColumns(col).every((c) => isEmptyCell(row[c])) &&
+    !cellText(row[col.UNIT])
+  );
+}
+
+/**
+ * Unused template row such as "Egyéb 1 | | | | 0 | 0 | 0 | 0": the quantity is an
+ * explicit 0, there is no unit and no price, and every number in the row is 0.
+ * Not a chapter — and nothing to import.
+ */
+function isPlaceholderRow(row: unknown[], col: ColumnMap): boolean {
+  return (
+    typeof row[col.QUANTITY] === "number" &&
+    hasNoItemData(row, col) &&
+    row.every((c) => typeof c !== "number" || c === 0)
+  );
+}
+
+/**
+ * Explanatory paragraph between the items ("Az elosztó berendezések … kivitelben.
+ * A gyártási műhelyterveket …"): no numbers, no unit, and a text that is too long
+ * — or spans several lines / sentences — to be a chapter title. Skipped without
+ * changing the current chapter.
+ */
+function isNoteRow(row: unknown[], col: ColumnMap): boolean {
+  if (!hasNoItemData(row, col)) return false;
+  const text = getCategoryName(row, col);
+  if (text.length > 150) return true;
+  if (text.length <= 60) return false;
+  const raw = String(row[col.NAME] ?? "");
+  return /[\r\n]/.test(raw.trim()) || /[.!?]\s+\p{Lu}/u.test(text);
 }
 
 /**
@@ -496,12 +688,7 @@ function isSummaryRow(row: unknown[], col: ColumnMap): boolean {
  * the sequence / item-number / name columns.
  */
 function isCategoryRow(row: unknown[], col: ColumnMap): boolean {
-  const numericEmpty =
-    isEmptyCell(row[col.QUANTITY]) &&
-    priceColumns(col).every((c) => isEmptyCell(row[c]));
-  if (!numericEmpty) return false;
-  if (cellText(row[col.UNIT])) return false;
-  return /\p{L}/u.test(getCategoryName(row, col));
+  return hasNoItemData(row, col) && /\p{L}/u.test(getCategoryName(row, col));
 }
 
 /**
@@ -533,14 +720,37 @@ function isDataRow(row: unknown[], col: ColumnMap): boolean {
   }
 
   if (qty !== 0) {
-    // Without a sequence column we still want a unit to be reasonably sure it is an item.
-    return col.SSZ >= 0 || unit.length > 0;
+    // Without a sequence column we still want a unit or a tételszám to be reasonably sure it is an item.
+    return col.SSZ >= 0 || unit.length > 0 || itemNumber.length > 0;
   }
 
   // Zero / missing / unreadable quantity: keep the row when it clearly is an item
   // (unit + identifier), so a quantity zeroed out in an offer shows up as a change
   // instead of a missing item — and an unreadable quantity is reported, not dropped.
   return unit.length > 0 && (itemNumber.length > 0 || parseNumber(sszText) !== null);
+}
+
+/** Sentence-case label from a header: "MEGAJÁNLOTT TÍPUS" → "Megajánlott típus". */
+function headerLabelText(header: string): string {
+  const h = header.replace(/\s+/g, " ").trim();
+  if (!h) return "";
+  const lower = h === h.toUpperCase() ? h.toLowerCase() : h;
+  return lower.charAt(0).toUpperCase() + lower.slice(1);
+}
+
+/** Item notes from the offered-type and remarks columns ("Megajánlott típus: X | megjegyzés"). */
+function buildItemNotes(row: unknown[], col: ColumnMap): string {
+  const parts: string[] = [];
+  const isBlank = (t: string) => !t || /^[-–—./\s]+$/.test(t);
+  if (col.TYPE >= 0) {
+    const type = cellText(row[col.TYPE]);
+    if (!isBlank(type)) parts.push(`${headerLabelText(col.headers[col.TYPE]) || "Típus"}: ${type}`);
+  }
+  if (col.NOTES >= 0) {
+    const note = cellText(row[col.NOTES]);
+    if (!isBlank(note)) parts.push(note);
+  }
+  return parts.join(" | ");
 }
 
 /** Collects formula error cells (#REF!, #DIV/0! …) as "row:col" → error text. */
@@ -620,7 +830,7 @@ export class HungarianBudgetStrategy implements ExcelParseStrategy {
       const ws = workbook.Sheets[name];
       if (!ws) continue;
       const data = XLSX.utils.sheet_to_json(ws, { header: 1, defval: "" }) as unknown[][];
-      if (findHeader(data, 20)) return true;
+      if (findHeader(data, 20, sheetMerges(ws))) return true;
     }
     // Also check for "Fejezet összesítő" or "Záradék" sheets
     return workbook.SheetNames.some(
@@ -648,7 +858,7 @@ export class HungarianBudgetStrategy implements ExcelParseStrategy {
       }
 
       const data = XLSX.utils.sheet_to_json(ws, { header: 1, defval: "", blankrows: true }) as unknown[][];
-      const header = data.length > 0 ? findHeader(data) : null;
+      const header = data.length > 0 ? findHeader(data, 30, sheetMerges(ws)) : null;
       // sheet_to_json starts at the sheet's first used row / column
       const range = ws["!ref"] ? XLSX.utils.decode_range(ws["!ref"]) : null;
       const rowOffset = range?.s.r ?? 0;
@@ -717,7 +927,7 @@ export class HungarianBudgetStrategy implements ExcelParseStrategy {
       // Price-like header columns that no role was assigned to.
       const assigned = new Set<number>([
         col.SSZ, col.ITEM_NUM ?? -1, col.NAME, col.QUANTITY, col.UNIT, col.MAT_UNIT, col.FEE_UNIT,
-        col.MAT_TOTAL, col.FEE_TOTAL, col.UNIT_PRICE, col.TOTAL,
+        col.MAT_TOTAL, col.FEE_TOTAL, col.UNIT_PRICE, col.TOTAL, col.TYPE, col.NOTES,
       ]);
       const unmappedPriceCols = col.headers
         .map((h, i) => ({ h: normHeader(h), i }))
@@ -748,9 +958,11 @@ export class HungarianBudgetStrategy implements ExcelParseStrategy {
 
         if (isSummaryRow(row, col)) continue;
 
+        // Unused template rows and explanatory paragraphs carry nothing to import.
+        if (isPlaceholderRow(row, col) || isNoteRow(row, col)) continue;
+
         if (isCategoryRow(row, col)) {
           currentSubCategory = getCategoryName(row, col);
-          subCategories.add(currentSubCategory);
           continue;
         }
 
@@ -765,6 +977,10 @@ export class HungarianBudgetStrategy implements ExcelParseStrategy {
             priceNotes.push("nem értelmezhető mennyiség");
           }
           const rawQuantity = qtyCell.value ?? 0;
+          if (!cellText(row[col.UNIT])) {
+            rowIssues.read.push("Hiányzik a mértékegység — a tétel egység nélkül került be");
+            priceNotes.push("hiányzó mértékegység");
+          }
           const quantity = normalizeQuantity(rawQuantity);
 
           const resolve = (comp: PriceComponent): PriceResolution => {
@@ -909,12 +1125,15 @@ export class HungarianBudgetStrategy implements ExcelParseStrategy {
             excelMaterialTotal: material.excelTotal,
             excelFeeTotal: fee.excelTotal,
             priceNotes,
+            notes: buildItemNotes(row, col),
             mainCategory: sheetName,
             subCategory: currentSubCategory,
             sourceSheet: sheetName,
             sourceRow: excelRow,
           });
 
+          // Only chapters that actually hold items become sections.
+          if (currentSubCategory) subCategories.add(currentSubCategory);
           sheetItemCount++;
           sheetMaterialTotal += material.total;
           sheetFeeTotal += fee.total;
